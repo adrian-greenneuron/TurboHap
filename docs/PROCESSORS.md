@@ -2,7 +2,7 @@
 
 Build TurboHap on the computer that will run your analyses. For the processor families below, a native build automatically selects the family optimisations your compiler supports. The same installation gives you both Standard and low-memory (LM) mode. [Linux installation](INSTALL.md#linux) · [Mac installation](../MACOS.md#install)
 
-| Platform | Processor family | Optimised generations | Haplotype scanner in v1.7.0 |
+| Platform | Processor family | Optimised generations | Haplotype scanner in v1.8.0 |
 | --- | --- | --- | --- |
 | Linux, x86-64 | Intel Xeon | Cascade Lake (2nd generation), Ice Lake (3rd), Sapphire Rapids (4th), Emerald Rapids (5th) and Granite Rapids (Xeon 6 P-cores) | AVX-512F when exposed by the system |
 | Linux, x86-64 | AMD EPYC | Milan (Zen 3) | AVX2 |
@@ -13,7 +13,7 @@ Build TurboHap on the computer that will run your analyses. For the processor fa
 
 Google Cloud’s C4A machines use the Neoverse V2-based Axion processor. N4A machines use the Neoverse N3-based Axion processor. Standard and LM both screen up to 512 candidate haplotypes per batch. This number describes how many candidates are considered together. The processor can handle the batch with one or more vector instructions.
 
-The [v1.7.0 benchmark timings and peak memory measurements](turbohap_benchmarks_221126.md) cover the DGX Spark. Performance on your system depends on the dataset, thread count, available memory and SSD speed. SSD speed can be particularly important in LM, which uses temporary files during analysis.
+The [v1.8.0 benchmark timings and peak memory measurements](turbohap_benchmarks_011226.md) cover the DGX Spark. Performance on your system depends on the dataset, thread count, available memory and SSD speed. SSD speed can be particularly important in LM, which uses temporary files during analysis.
 
 ## What if my processor is unfamiliar?
 

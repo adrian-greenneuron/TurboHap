@@ -24,6 +24,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (turbohap_effective_flags MATCHES 
         endif()
         set(active_profile "${legacy_profile}")
         if(FINDHAP_TRY_CPU_PROFILE OR turbohap_default_spark_clang OR
+                (TURBOHAP_AUTO_LINUX_CLANG STREQUAL CMAKE_CXX_COMPILER AND turbohap_host_model STREQUAL "axion") OR
                 (turbohap_host_model MATCHES "^(axion-n3|orin)$" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$"))
             set(active_profile "${turbohap_host_model}")
         endif()

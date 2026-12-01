@@ -16,16 +16,18 @@ set(turbohap_arm_test [=[
         return result;
     }
 ]=])
-set(turbohap_default_spark_clang FALSE)
-if(FINDHAP_AUTO_SPARK_CLANG STREQUAL CMAKE_CXX_COMPILER AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-        AND turbohap_native_request AND turbohap_host_model STREQUAL "gb10" AND NOT turbohap_explicit_flags
-        AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-(mtune|march|mcpu)=")
-    set(turbohap_default_spark_clang TRUE)
+if(TURBOHAP_AUTO_LINUX_CLANG STREQUAL CMAKE_CXX_COMPILER AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     # An unpacked LLVM installation may supply libomp outside the loader's
     # system paths. Carry the linked location into installed executables.
     if(NOT DEFINED CMAKE_INSTALL_RPATH_USE_LINK_PATH)
         set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
     endif()
+endif()
+set(turbohap_default_spark_clang FALSE)
+if(FINDHAP_AUTO_SPARK_CLANG STREQUAL CMAKE_CXX_COMPILER AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+        AND turbohap_native_request AND turbohap_host_model STREQUAL "gb10" AND NOT turbohap_explicit_flags
+        AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-(mtune|march|mcpu)=")
+    set(turbohap_default_spark_clang TRUE)
     string(APPEND FINDHAP_DEFAULT_RELEASE_FLAGS " -mtune=generic")
     set(turbohap_recipe_reason "native DGX Spark; generic Clang scheduling and LLVM OpenMP")
 endif()

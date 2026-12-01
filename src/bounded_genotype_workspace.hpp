@@ -292,6 +292,7 @@ public:
     }
 
     void finish_population() { if (dense_) dense_->finish_population(); }
+    void release_expanded_file() { file_.reset(); }
     bool packed() const { return !dense_; }
     size_t bytes() const { return dense_ ? dense_->bytes() : offsets_.back(); }
     uint64_t read_bytes() const { return read_bytes_; }

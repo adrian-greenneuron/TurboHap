@@ -1,4 +1,5 @@
 #pragma once
+#include "previous_library.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -58,7 +59,7 @@ inline Plan make_plan(const int* starts, const int* lengths, int count,
     return plan;
 }
 
-template<class HapId>
+template<bool packed = false, class HapId>
 inline int reconstruct(int8_t* destination, int length, int animal, int maxped,
                        const std::vector<Overlap>& overlaps, const HapId* previous_haps,
                        const int8_t* previous_library, const size_t* previous_offsets,
@@ -69,14 +70,20 @@ inline int reconstruct(int8_t* destination, int length, int animal, int maxped,
                            + size_t(animal - 1) * 2;
         const int h1 = previous_haps[entry], h2 = previous_haps[entry + 1];
         if (h1 <= 0 || h2 <= 0) continue;
-        const int8_t* first = previous_library + previous_offsets[overlap.previous_segment - 1]
-                            + size_t(h1 - 1) * previous_maxlen + overlap.previous_offset;
-        const int8_t* second = previous_library + previous_offsets[overlap.previous_segment - 1]
-                             + size_t(h2 - 1) * previous_maxlen + overlap.previous_offset;
+        const size_t stride = packed ? ::previous_library::row_bytes(previous_maxlen) : size_t(previous_maxlen);
+        const int8_t* segment = previous_library + previous_offsets[overlap.previous_segment - 1];
+        const int8_t* first = segment + size_t(h1-1)*stride;
+        const int8_t* second = segment + size_t(h2-1)*stride;
         int8_t* output = destination + overlap.destination_offset;
-        for (int l = 0; l < overlap.length; ++l)
-            if (first[l] != 1 && second[l] != 1)
-                output[l] = (first[l] + second[l]) / 2;
+        if constexpr (packed) {
+            ::previous_library::merge<false>(output, first, second, overlap.previous_offset, overlap.length, missing);
+        } else {
+            first += overlap.previous_offset;
+            second += overlap.previous_offset;
+            for (int l = 0; l < overlap.length; ++l)
+                if (first[l] != 1 && second[l] != 1)
+                    output[l] = (first[l] + second[l]) / 2;
+        }
     }
     int known = 0;
     for (int l = 0; l < length; ++l) known += destination[l] != missing;

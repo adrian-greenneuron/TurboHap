@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cinttypes>
 #include <cmath>
+#include <cfenv>
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -99,6 +100,13 @@ using ActiveGenotypeCache = GenotypeCache;
 #define FINDHAP_SPLIT_TYPED_SNAPSHOT 0
 #endif
 #endif
+// LM can retain the typed assignments through expansion. Standard's
+// measured compact snapshot and explicit split-snapshot overrides stay intact.
+#if defined(FINDHAP_LOW_MEMORY) && !FINDHAP_SPLIT_TYPED_SNAPSHOT
+#define FINDHAP_LM_IN_PLACE_ASSIGNMENTS 1
+#else
+#define FINDHAP_LM_IN_PLACE_ASSIGNMENTS 0
+#endif
 #ifndef FINDHAP_INDEX_MIN_LENGTH
 #define FINDHAP_INDEX_MIN_LENGTH 16
 #endif
@@ -135,6 +143,7 @@ using ActiveGenotypeCache = GenotypeCache;
 #endif
 #include "pedigree_conflict.hpp"
 #include "inheritance_codes.hpp"
+#include "ordered_inheritance_output.hpp"
 #if FINDHAP_POP_CONFLICT_BACKEND
 #include "conflict_scan.hpp"
 #endif
@@ -520,26 +529,80 @@ public:
     }
 };
 
-// Write one hap.list line: 2f10.5,i10,2i3,i7,i8,i6,1x,<nhapdata>i1
-static void fast_write_haplist_line(FILE* fp, char* haplist_buf_io, float hap_pct, double tot_pct,
-    int hap_num, int chrom, int istep, int iseg, int istart, int seglen,
-    const int8_t* hapdata, int nhapdata) {
-    FINDHAP_LIBRARY_SAMPLE(format_sample, 3);
+// Each hap.list record has a 58-byte header followed by the alleles and newline.
+struct HapListRow {
+    const int8_t* alleles;
+    double cumulative_percent;
+    float percent;
+    int id, chromosome, step, segment, start, length;
+};
+
+static void format_haplist_line(char* dest, const HapListRow& row) {
 #if FINDHAP_LIBRARY_FORMAT
-    turbohap_output::haplist_header<(FINDHAP_LIBRARY_FORMAT >= 2)>(haplist_buf_io, hap_pct, tot_pct, hap_num, chrom,
-                                   istep, iseg, istart, seglen);
+    turbohap_output::haplist_header<(FINDHAP_LIBRARY_FORMAT >= 2)>(dest, row.percent,
+        row.cumulative_percent, row.id, row.chromosome, row.step, row.segment, row.start, row.length);
 #else
-    snprintf(haplist_buf_io, 59, "%10.5f%10.5f%10d%3d%3d%7d%8d%6d ",
-             hap_pct, tot_pct, hap_num, chrom, istep, iseg, istart, seglen);
+    snprintf(dest, 59, "%10.5f%10.5f%10d%3d%3d%7d%8d%6d ", row.percent, row.cumulative_percent,
+             row.id, row.chromosome, row.step, row.segment, row.start, row.length);
 #endif
-    for (int l = 0; l < nhapdata; l++) {
-        haplist_buf_io[58 + l] = static_cast<char>(hapdata[l] + '0');
-    }
-    haplist_buf_io[58 + nhapdata] = '\n';
-    FINDHAP_LIBRARY_SAMPLE_END(format_sample);
-    FINDHAP_LIBRARY_SAMPLE(submit_sample, 4);
-    fwrite(haplist_buf_io, 1, 58 + nhapdata + 1, fp);
+    for (int l = 0; l < row.length; ++l) dest[58 + l] = static_cast<char>(row.alleles[l] + '0');
+    dest[58 + row.length] = '\n';
 }
+
+class HapListWriter {
+    struct Pending { HapListRow row; size_t offset; };
+    static constexpr size_t byte_budget = 2 * 1024 * 1024;
+    static constexpr size_t row_limit = 16384;
+    int threads_;
+    char* single_row_;
+    FILE* stream_ = nullptr;
+    std::vector<Pending> pending_;
+    std::unique_ptr<char[]> text_;
+    size_t used_ = 0;
+
+public:
+    HapListWriter(int threads, char* single_row) : threads_(threads), single_row_(single_row) {
+        if (std::fegetround() != FE_TONEAREST) threads_ = 1;
+#ifdef FINDHAP_LIBRARY_PROFILE
+        // The optional serial-format sampler updates shared counters.
+        threads_ = 1;
+#endif
+    }
+
+    void flush() {
+        if (pending_.empty()) return;
+        const int count = static_cast<int>(pending_.size());
+        #pragma omp parallel for schedule(static) num_threads(threads_) if(count >= 256)
+        for (int i = 0; i < count; ++i) {
+            const Pending& p = pending_[i];
+            format_haplist_line(text_.get() + p.offset, p.row);
+        }
+        fwrite(text_.get(), 1, used_, stream_);
+        pending_.clear();
+        used_ = 0;
+    }
+
+    void append(FILE* output, const HapListRow& row) {
+        const size_t bytes = 59 + static_cast<size_t>(row.length);
+        if (threads_ == 1 || bytes > byte_budget) {
+            if (used_) flush();
+            FINDHAP_LIBRARY_SAMPLE(format_sample, 3);
+            format_haplist_line(single_row_, row);
+            FINDHAP_LIBRARY_SAMPLE_END(format_sample);
+            FINDHAP_LIBRARY_SAMPLE(submit_sample, 4);
+            fwrite(single_row_, 1, bytes, output);
+            return;
+        }
+        if (stream_ != output || bytes > byte_budget - used_ || pending_.size() == row_limit) flush();
+        if (!text_) {
+            text_.reset(new char[byte_budget]);
+            pending_.reserve(row_limit);
+        }
+        stream_ = output;
+        pending_.push_back({row, used_});
+        used_ += bytes;
+    }
+};
 
 // Write one hap.found line: i10,i2,i3,i6,3x,<nsegs>(1x,i0)
 template<typename HaplotypeId>
@@ -1180,6 +1243,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     // These arrays contain only zero or segment-local IDs bounded by maxhap.
     // Animal indices, counts, frequency arithmetic and search remain int.
     std::unique_ptr<HaplotypeId[]> keephap, fromprog;
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+    std::vector<int> untyped_animals, untyped_snapshot_row;
+#endif
 #if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 0 && \
     !defined(FINDHAP_LOW_MEMORY) && !FINDHAP_SPLIT_TYPED_SNAPSHOT
     findhap::ReusableSnapshotBuffer<HaplotypeId, FINDHAP_PHASE_STD_SNAPSHOT_REUSE == 2> prevkeephap;
@@ -1784,6 +1850,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     findhap::NativePhaseBufferBank<uint8_t> genotype_worker_pools;
 #endif
     for (step = 1; step <= steps; step++) {
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+        const bool read_assignments_in_place = step > 1 && !exist15;
+#endif
         FINDHAP_PHASE(step_trace, "step", step);
         report_events.emit("step_start", step);
         if (step == 1) {
@@ -1807,7 +1876,20 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             legacy_printf(" Step  %d change maxlen to  %d\n", step, maxlen);
             // Store previous haplotypes
             prevsegs = maxseg;
-#if FINDHAP_SPLIT_TYPED_SNAPSHOT
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+            if (read_assignments_in_place && untyped_snapshot_row.empty()) {
+                untyped_snapshot_row.resize(size_t(nped) + 1);
+                for (int animal = 1; animal <= nped; ++animal) {
+                    if (listeqn[animal] == 0) {
+                        untyped_animals.push_back(animal);
+                        untyped_snapshot_row[animal] = static_cast<int>(untyped_animals.size());
+                    }
+                }
+            }
+            const size_t rows = read_assignments_in_place ? untyped_animals.size() : size_t(maxped);
+            prevkeephap.reset();
+            prevkeephap = findhap::make_phase_buffer<HaplotypeId>(2 * rows * prevsegs);
+#elif FINDHAP_SPLIT_TYPED_SNAPSHOT
             // Genotype presence is fixed. Expansion reads the typed rows;
             // later rematching reads only the untyped rows.
             if (previous_row.empty()) {
@@ -1832,7 +1914,26 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             // ID in each segment, preserving those IDs and all required alleles.
             prevhap_offsets.resize(prevsegs);
             std::vector<size_t> previous_sizes(prevsegs);
+            const size_t previous_row_bytes = previous_library::row_bytes(prevmaxlen);
             size_t previous_bytes = 0;
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+            if (read_assignments_in_place) {
+                #pragma omp parallel for schedule(static) num_threads(threads)
+                for (int ss = 0; ss < prevsegs; ++ss) {
+                    const auto* source = keephap.get() + size_t(ss) * 2 * maxped;
+                    int highest_id = 0;
+                    for (size_t entry = 0; entry < size_t(2) * nped; ++entry)
+                        highest_id = std::max(highest_id, int(source[entry]));
+                    previous_sizes[ss] = previous_row_bytes * highest_id;
+                    for (size_t row = 0; row < untyped_animals.size(); ++row) {
+                        const size_t from = 2 * size_t(untyped_animals[row] - 1);
+                        const size_t to = 2 * (size_t(ss) * untyped_animals.size() + row);
+                        prevkeephap[to] = source[from];
+                        prevkeephap[to + 1] = source[from + 1];
+                    }
+                }
+            }
+#endif
 #if FINDHAP_SPLIT_TYPED_SNAPSHOT
             #pragma omp parallel for schedule(static) num_threads(threads)
             for (int segment = 1; segment <= prevsegs; ++segment) {
@@ -1848,21 +1949,30 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     *destination++ = source[1];
                     highest_id = std::max({highest_id, int(source[0]), int(source[1])});
                 }
-                previous_sizes[segment - 1] = size_t(prevmaxlen) * highest_id;
+                previous_sizes[segment - 1] = previous_row_bytes * highest_id;
             }
             for (int ss = 0; ss < prevsegs; ++ss) {
                 const size_t bytes = previous_sizes[ss];
 #else
             for (int ss = 0; ss < prevsegs; ++ss) {
                 int highest_id = 0;
-                size_t first = (size_t)ss * 2 * maxped;
-                for (size_t entry = 0; entry < (size_t)2 * maxped; ++entry) {
-                    int id = keephap[first + entry];
-                    prevkeephap[first + entry] = id;
-                    highest_id = std::max(highest_id, id);
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+                if (!read_assignments_in_place) {
+#endif
+                    size_t first = (size_t)ss * 2 * maxped;
+                    for (size_t entry = 0; entry < (size_t)2 * maxped; ++entry) {
+                        int id = keephap[first + entry];
+                        prevkeephap[first + entry] = id;
+                        highest_id = std::max(highest_id, id);
+                    }
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+                    previous_sizes[ss] = previous_row_bytes * highest_id;
                 }
-                const size_t bytes = (size_t)prevmaxlen * highest_id;
+                const size_t bytes = previous_sizes[ss];
+#else
+                const size_t bytes = previous_row_bytes * highest_id;
                 previous_sizes[ss] = bytes;
+#endif
 #endif
                 prevhap_offsets[ss] = previous_bytes;
                 if (bytes > std::numeric_limits<size_t>::max() - previous_bytes)
@@ -1880,9 +1990,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             #pragma omp parallel for schedule(static) num_threads(threads)
 #endif
             for (int ss = 0; ss < prevsegs; ++ss) {
-                memcpy(prevhaplist.get() + prevhap_offsets[ss],
-                       haplist_arr.get() + (size_t)ss * maxhap * prevmaxlen,
-                       previous_sizes[ss]);
+                if (previous_sizes[ss] == 0) continue;
+                const int8_t* source = haplist_arr.get() + size_t(ss) * maxhap * prevmaxlen;
+                auto* destination = reinterpret_cast<uint8_t*>(prevhaplist.get() + prevhap_offsets[ss]);
+                const size_t rows = previous_sizes[ss] / previous_row_bytes;
+                for (size_t id = 0; id < rows; ++id) {
+                    findhap_packed::pack(destination + id*previous_row_bytes, source + id*prevmaxlen,
+                                         size_t(len_arr[ss+1]));
+                }
             }
             memcpy(prevstartloc.get(), startloc.get(), (loci + 1) * sizeof(int));
         }
@@ -1988,7 +2103,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         }
 #endif
         memset(nhap_arr.get(), 0, (size_t)maxseg * FINDHAP_NHAP_STRIDE * sizeof(int));
-        memset(keephap.get(), 0, (size_t)2 * maxped * maxseg * sizeof(HaplotypeId));
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+        if (!read_assignments_in_place)
+#endif
+            memset(keephap.get(), 0, (size_t)2 * maxped * maxseg * sizeof(HaplotypeId));
         memset(hapseg_arr.get(), 0, 2 * loci * sizeof(int8_t));
         memset(phaps.get(), 0, maxseg * sizeof(int));
 
@@ -2153,6 +2271,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         auto expanded_scratch = std::make_unique<int8_t[]>(expansion_loci_stride * threads);
         auto raw_scratch = std::make_unique<int8_t[]>(expansion_raw_stride * threads);
         int expanded_nhigh = 0;
+        const bool report_input_histogram = !turbohap_reporting::modern_stdout();
         const bool count_chromosome_calls = chromosome_processing && step == steps;
         if (count_chromosome_calls)
             chromosome_called.resize(checked_array_count<int>("chromosome observed calls", maxped, chromosome_count));
@@ -2181,6 +2300,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #if FINDHAP_SPLIT_TYPED_SNAPSHOT
         const HaplotypeId* __restrict__ p_prevkeephap = prev_typed_assignments.get();
         const int typed_snapshot_rows = previous_typed_rows;
+#elif FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+        const HaplotypeId* p_prevkeephap = read_assignments_in_place ? keephap.get() : prevkeephap.get();
+        const int typed_snapshot_rows = maxped;
 #else
         const HaplotypeId* __restrict__ p_prevkeephap = prevkeephap.get();
         const int typed_snapshot_rows = maxped;
@@ -2283,18 +2405,11 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     }
                     if (l_hap[0] > 0 && l_hap[1] > 0) {
                         const int8_t* previous1 = p_prevhaplist + p_prevhap_offsets[l_seg - 1]
-                            + (size_t)(l_hap[0] - 1) * prevmaxlen;
+                            + size_t(l_hap[0] - 1) * previous_library::row_bytes(prevmaxlen);
                         const int8_t* previous2 = p_prevhaplist + p_prevhap_offsets[l_seg - 1]
-                            + (size_t)(l_hap[1] - 1) * prevmaxlen;
-                        for (int ll = 1; ll <= p_prevlen[l_seg]; ll++) {
-                            int l_locus = p_prevstartloc[l_seg] + ll - 1;
-                            if (expanded[l_locus - 1] == missing) {
-                                if (previous1[ll - 1] != 1 && previous2[ll - 1] != 1) {
-                                    expanded[l_locus - 1] =
-                                        (previous1[ll - 1] + previous2[ll - 1]) / 2;
-                                }
-                            }
-                        }
+                            + size_t(l_hap[1] - 1) * previous_library::row_bytes(prevmaxlen);
+                        previous_library::merge<true>(expanded+p_prevstartloc[l_seg]-1, previous1, previous2,
+                                                      0, p_prevlen[l_seg], missing);
                     }
                 }
             }
@@ -2331,7 +2446,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                         if (exist15 || missing_calls <= 0.6 * chromosome_loci) density = 1;
                         else if (missing_calls < 0.95 * chromosome_loci) density = 2;
                     }
-                } else {
+                } else if (report_input_histogram) {
 #if TURBOHAP_NATIVE_MILAN && defined(FINDHAP_LOW_MEMORY)
                     count_expanded_row(expanded, loci, genfreq);
 #else
@@ -2368,6 +2483,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #endif
         expanded_scratch.reset();
         raw_scratch.reset();
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+        if (read_assignments_in_place)
+            memset(keephap.get(), 0, (size_t)2 * maxped * maxseg * sizeof(HaplotypeId));
+#endif
         // ---- End pre-expansion ----
         FINDHAP_END(expansion_trace);
         report_events.phase("Genotype expansion", "completed", step);
@@ -2727,7 +2846,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             // the original animal order within each segment; do not parallelise
             // families or generations sharing a parent or haplotype library.
             WorkerFailure rematch_failure;
-#if FINDHAP_SPLIT_TYPED_SNAPSHOT
+#if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
+            const int untyped_snapshot_rows = static_cast<int>(untyped_animals.size());
+            auto snapshot_animal = [&](int animal) noexcept { return untyped_snapshot_row[animal]; };
+#elif FINDHAP_SPLIT_TYPED_SNAPSHOT
             const int untyped_snapshot_rows = previous_untyped_rows;
             auto snapshot_animal = [&](int animal) noexcept { return -previous_row[animal]; };
 #else
@@ -2753,7 +2875,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                                 reconstructed.resize(length);
                                 std::unique_ptr<CandidateIndex> candidate_index;
                                 for (int animal : rematch_animals) {
-                                    const int known = pedigree_rematch::reconstruct(
+                                    const int known = pedigree_rematch::reconstruct<true>(
                                         reconstructed.data(), length, snapshot_animal(animal), untyped_snapshot_rows,
                                         rematch_plan.segments[current - 1], prevkeephap.get(),
                                         prevhaplist.get(), prevhap_offsets.data(), prevmaxlen, missing);
@@ -2800,15 +2922,11 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                         }
                         if (hap[0] > 0 && hap[1] > 0) {
                             const int8_t* previous1 = prevhaplist.get() + prevhap_offsets[seg - 1]
-                                + (size_t)(hap[0] - 1) * prevmaxlen;
+                                + size_t(hap[0] - 1) * previous_library::row_bytes(prevmaxlen);
                             const int8_t* previous2 = prevhaplist.get() + prevhap_offsets[seg - 1]
-                                + (size_t)(hap[1] - 1) * prevmaxlen;
-                            for (l = 1; l <= prevlen[seg]; l++) {
-                                if (previous1[l - 1] != 1 && previous2[l - 1] != 1) {
-                                    locus = prevstartloc[seg] + l - 1;
-                                    genotype[locus - 1] = (previous1[l - 1] + previous2[l - 1]) / 2;
-                                }
-                            }
+                                + size_t(hap[1] - 1) * previous_library::row_bytes(prevmaxlen);
+                            previous_library::merge<false>(genotype.get()+prevstartloc[seg]-1, previous1, previous2,
+                                                           0, prevlen[seg], missing);
                         }
                     }
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -3639,6 +3757,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             count_assignment[animal - 1] = listeqn[animal] > 0;
 #endif
         if (step == steps) {
+#ifdef FINDHAP_LOW_MEMORY_PLUS
+            cache_expanded.release_expanded_file();
+#endif
             FINDHAP_PHASE(output_trace, "output", step);
             legacy_printf("\n");
             const auto write_quality_headers = [](const ResultFiles& result, int x_segment) {
@@ -3767,6 +3888,11 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             // Only the small inheritance scratch buffer is replicated per worker.
             const size_t scoped_inherit_stride = 2 * size_t(maxseg) + 64;
             std::vector<char> scoped_inheritance(chromosome_processing ? scoped_inherit_stride * output_threads : 0);
+            const size_t inheritance_row_bound = 4 * size_t(maxseg) + 64 * size_t(chromosome_count);
+            const bool ordered_inheritance = !chromosome_processing && threads > 1 &&
+                inheritance_row_bound <= turbohap_output::inheritance_batch_bytes;
+            std::vector<int> eligible_inheritance;
+            if (ordered_inheritance) eligible_inheritance.reserve(nped);
             const auto write_inheritance = [&](FILE* output, int animal, int c, char* scoped_buffer = nullptr) {
 #if FINDHAP_BUFFER_INHERIT
                 char* payload = scoped_buffer ? scoped_buffer : inherit_payload.data();
@@ -4193,8 +4319,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                             }
 
                             // hap.inherit
-                            if (usable == 1)
-                                for (int c = chrome1; c <= chromes; ++c) write_inheritance(fp28, i, c);
+                            if (usable == 1) {
+                                if (ordered_inheritance) eligible_inheritance.push_back(i);
+                                else for (int c = chrome1; c <= chromes; ++c) write_inheritance(fp28, i, c);
+                            }
 
                             if (usable == 1) {
                                 n31++;
@@ -4282,6 +4410,12 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             if (dense_writer) dense_writer->finish();
             if (chromosome_writer) chromosome_writer->finish();
 #endif
+            if (ordered_inheritance) {
+                report_events.phase("Inheritance file", "started", step);
+                turbohap_output::write_ordered_inheritance(fp28, eligible_inheritance, animkey.get(),
+                    patmat.get(), maxped, chrome1, chromes, startseg.get(), stopseg.get(), threads);
+                report_events.phase("Inheritance file", "completed", step);
+            }
 #ifdef FINDHAP_LOW_MEMORY_PLUS
             if (output_cache_error) std::rethrow_exception(output_cache_error);
             genotype_cache->release_batch();
@@ -4411,6 +4545,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
         FINDHAP_END(library_found_trace);
         FINDHAP_PHASE(library_list_trace, "library_list", step);
+        HapListWriter library_writer(threads, text_buffers.list());
         n25 = 0;
         for (seg = 1; seg <= maxseg; seg++) {
             totfreq = 0.0;
@@ -4455,14 +4590,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     if (listout == 1 || (listout == -1 && step == steps)) {
                         const int c = chro[seg - 1];
                         FILE* output = chromosome_processing ? chromosome_results[c - chrome1].library : fp25;
-                        if (output) fast_write_haplist_line(output, text_buffers.list(),
-                            100.0f * hapfreq_arr[IDX2(ordered_haplotype, seg, maxhap)] / haptot,
+                        if (output) library_writer.append(output, {
+                            &haplist_arr[IDX3(1, ordered_haplotype, seg, maxlen, maxhap)],
                             100.0 * totfreq,
+                            100.0f * hapfreq_arr[IDX2(ordered_haplotype, seg, maxhap)] / haptot,
                             ordered_haplotype, c, step,
                             chromosome_processing ? seg - startseg[c - 1] + 1 : seg,
-                            chromosome_processing ? startloc[seg] - loc1[c - 1] + 1 : startloc[seg], len_arr[seg],
-                            &haplist_arr[IDX3(1, ordered_haplotype, seg, maxlen, maxhap)],
-                            len_arr[seg]);
+                            chromosome_processing ? startloc[seg] - loc1[c - 1] + 1 : startloc[seg],
+                            len_arr[seg]});
                     }
                     n25++;
                     if (n <= 20 && seg == 1 && step == steps) {
@@ -4477,6 +4612,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             }
             nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE] = n;
         }
+        library_writer.flush();
         FINDHAP_END(library_list_trace);
         FINDHAP_LIBRARY_ENABLE(false);
 

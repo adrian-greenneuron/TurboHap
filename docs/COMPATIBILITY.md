@@ -14,7 +14,7 @@ For an example of which animals qualify for matching and which appear in the gen
 
 ## What the release benchmarks checked
 
-On all nine release datasets, v1.7.0 produced **360/360 exact file matches** against the same references used to check v1.6.0. Standard and LM each ran twice. Every completed file was checked in raw bytes by size and SHA-256. The previously published GNU FindHap controls provide 14 runs on eight of those datasets. Of their 140 file comparisons, **126 matched byte for byte**. In 14 `cross.overs` files the header and complete records matched, including duplicate records, after allowing for record order. Multithreaded GNU FindHap can write its crossover records in a different order. The million-animal dataset has a TurboHap reference only. [Measurements and checks](turbohap_benchmarks_221126.md)
+On all nine release datasets, v1.8.0 produced **360/360 exact file matches** against the same references used to check v1.7.0. Both TurboHap modes ran twice per dataset. Every completed file was checked in raw bytes by size and SHA-256. The GNU Fortran 15.3.0 FindHap controls provide 14 runs on eight of those datasets. Of their 140 file comparisons, **126 matched byte for byte**. In 14 `cross.overs` files the header and complete records matched, including duplicate records, after allowing for record order. Multithreaded GNU FindHap can write its crossover records in a different order. The million-animal dataset has a TurboHap reference only. [Measurements and checks](turbohap_benchmarks_011226.md)
 
 All nine benchmark maps contain autosomes only. The chromosome and X choices have separate evidence. On a cohort with an X-specific map, the ten files for chromosome 1 and the ten files for X each matched the corresponding standalone corrected run in Standard and LM. These checks included the inferred calls, per-animal quality scores, and which animals passed or failed the output filters. Together these comparisons gave **40/40 exact file matches**.
 
@@ -28,7 +28,7 @@ To verify exact matches, compare the raw byte length and SHA-256 of each enabled
 
 ## The executable used for the benchmarks
 
-A clean build from the release source on the DGX Spark with GCC 13.3.0 reproduced the executable used for all 36 TurboHap measurements. It was 2,196,328 bytes with SHA-256 `938fb1cb5c76c8d8213f6f44ac9f90f3b24d490d6abb912bf6f9bf600bfaf8da`. This identifies the benchmark executable. For a build on your own computer, use the example below to check the results.
+A clean build from the release source on the DGX Spark with Clang 20.1.2 reproduced the executable used for all 36 TurboHap measurements. It was 1,620,128 bytes with SHA-256 `c06c898a2af57d86065774c2711ca399aff31e2716968cc34a08c8e987825f8e`. This identifies the benchmark executable. For a build on your own computer, use the example below to check the results.
 
 ## Installation checks
 

@@ -5,7 +5,7 @@ genotype imputation while preserving output compatibility._**
 
 ## v1.6.0 manuscript · 20 November 2026
 
-The manuscript and supplementary methods use **TurboHap v1.6.0** for their code, figures, tables and benchmark results. Both PDFs are reproduced here as issued on 20 November 2026. The author manuscript has not been peer reviewed. [Benchmarks for the v1.7.0 software](../turbohap_benchmarks_221126.md)
+The manuscript and supplementary methods use **TurboHap v1.6.0** for their code, figures, tables and benchmark results. Both PDFs are reproduced here as issued on 20 November 2026. The author manuscript has not been peer reviewed. [Benchmarks for the v1.8.0 software](../turbohap_benchmarks_011226.md)
 
 | Download | Contents |
 | --- | --- |

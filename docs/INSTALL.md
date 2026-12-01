@@ -2,7 +2,7 @@
 
 The build installs three programs. `findhap` runs Standard or low-memory (LM) inference, `turbohap-validate-inputs` audits your input files, and `turbohap-build-info` identifies the compiler and processor settings in your executable. All three run on the CPU. They require neither Python nor a Fortran compiler for routine use.
 
-Download the v1.7.0 source ZIP from the release’s **Assets**, extract it and open the folder containing `CMakeLists.txt`. Keep the `cmake/`, `src/`, `tools/` and `examples/` directories together. Use a fresh build directory when upgrading or changing CPUs, compilers or OpenMP runtimes. Native builds target the machine on which you compile them.
+Download the v1.8.0 source ZIP from the release’s **Assets**, extract it and open the folder containing `CMakeLists.txt`. Keep the `cmake/`, `src/`, `tools/` and `examples/` directories together. Use a fresh build directory when upgrading or changing CPUs, compilers or OpenMP runtimes. Native builds target the machine on which you compile them.
 
 ## Linux
 
@@ -10,7 +10,7 @@ Install CMake 3.16 or newer, a C++17 compiler and OpenMP. On Debian or Ubuntu, t
 
 ```sh
 sudo apt update
-sudo apt install build-essential cmake python3
+sudo apt install build-essential clang libomp-dev lld cmake python3
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
 ./build/turbohap-build-info --version
@@ -19,7 +19,7 @@ python3 examples/check_installation.py
 
 `--parallel 2` here controls compilation. Choose the number of inference threads when running `findhap`. Other Linux distributions can use their equivalent packages. Windows users can follow the Linux instructions under WSL2. Native Windows builds are unsupported.
 
-On a native DGX Spark, a fresh build selects `g++-13` when available. If it is absent, configuration tries Clang with LLVM OpenMP and then the system GNU C++ compiler. An explicit compiler or toolchain takes precedence. The release benchmarks used GNU C++ 13.3.0 with libgomp. To reproduce that compiler choice on a machine with the same toolchain installed, configure a new directory explicitly:
+On Linux, a fresh native build selects Clang with LLVM OpenMP when the toolchain passes a compile, link and execution check. If no Clang toolchain passes, configuration tries the system GNU C++ compiler. An explicit compiler or toolchain takes precedence. The v1.8.0 release benchmarks used Clang 20.1.2 with LLVM OpenMP. To use the GNU compiler from the v1.7.0 benchmarks on a machine with that toolchain installed, configure a new directory explicitly:
 
 ```sh
 g++-13 --version

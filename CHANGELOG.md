@@ -1,11 +1,20 @@
 # Changelog
 
+## 1.8.0 — 1 December 2026
+
+- Standard and LM store four previous-stage haplotype calls per byte, with AVX2 or AVX-512BW unpacking on supported x86 builds. LM also avoids a second copy of genotyped animals’ haplotype assignments.
+- LM closes the expanded-genotype temporary file before writing the final results.
+- Both modes format the haplotype library and inheritance records in parallel, preserving record order.
+- Modern console mode skips the genome-wide genotype tally used only for the legacy console table.
+- Native Linux builds prefer Clang with LLVM OpenMP and fall back to GCC.
+- Updated the [nine-dataset benchmarks](docs/turbohap_benchmarks_011226.md), [comparison with v1.7.0](docs/turbohap_release_comparison_011226.md) and [nine-release history](docs/turbohap_release_history_011226.md). [v1.8.0 release notes](docs/turbohap_release_notes_011226.md)
+
 ## 1.7.0 — 23 November 2026
 
 - Standard and LM screen up to 512 candidate haplotypes per group. Native builds select the appropriate scanner for the processor. Matching, tie-breaking and output order are preserved.
 - Both modes use adjacent candidate data on AVX-512F and NEON systems. Added native Milan scanning improvements, faster genotype expansion and streamed result writing for Milan LM, and streamlined result writing on Apple silicon.
 - Added the scanner backend, batch size and memory layout to the per-mode build report.
-- Updated the [nine-dataset benchmarks](docs/turbohap_benchmarks_221126.md), [comparison with v1.6.0](docs/turbohap_release_comparison_221126.md) and [eight-release history](docs/turbohap_release_history_221126.md). [v1.7.0 release notes](docs/turbohap_release_notes_221126.md)
+- Updated the [nine-dataset benchmarks](https://github.com/adrian-greenneuron/TurboHap/blob/v1.7.0/docs/turbohap_benchmarks_221126.md), [comparison with v1.6.0](https://github.com/adrian-greenneuron/TurboHap/blob/v1.7.0/docs/turbohap_release_comparison_221126.md) and [eight-release history](https://github.com/adrian-greenneuron/TurboHap/blob/v1.7.0/docs/turbohap_release_history_221126.md). [v1.7.0 release notes](https://github.com/adrian-greenneuron/TurboHap/blob/v1.7.0/docs/turbohap_release_notes_221126.md)
 
 ## 1.6.0 — 20 November 2026
 
