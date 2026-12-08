@@ -23,11 +23,13 @@ if(TURBOHAP_AUTO_LINUX_CLANG STREQUAL CMAKE_CXX_COMPILER AND CMAKE_CXX_COMPILER_
         set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
     endif()
 endif()
-set(turbohap_default_spark_clang FALSE)
-if(FINDHAP_AUTO_SPARK_CLANG STREQUAL CMAKE_CXX_COMPILER AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+# The same qualified Spark toolchain can be selected automatically or through CXX.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+        AND (FINDHAP_AUTO_SPARK_CLANG STREQUAL CMAKE_CXX_COMPILER OR
+             ((CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "22.1.8" OR CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "20.1.2")
+              AND "omp" IN_LIST OpenMP_CXX_LIB_NAMES))
         AND turbohap_native_request AND turbohap_host_model STREQUAL "gb10" AND NOT turbohap_explicit_flags
         AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )-(mtune|march|mcpu)=")
-    set(turbohap_default_spark_clang TRUE)
     string(APPEND FINDHAP_DEFAULT_RELEASE_FLAGS " -mtune=generic")
     set(turbohap_recipe_reason "native DGX Spark; generic Clang scheduling and LLVM OpenMP")
 endif()

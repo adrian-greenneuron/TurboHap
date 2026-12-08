@@ -79,6 +79,7 @@ inline void information(std::ostream& out, const char* executable_sha256) {
         << ",\"source_commit\":" << quoted(source_commit)
         << ",\"source_sha256\":" << quoted(source_sha256)
         << ",\"executable_sha256\":" << quoted(executable_sha256)
+        << ",\"executable_sha256_scope\":\"build-tree findhap (before installation or stripping)\""
         << ",\"compiler\":" << quoted(compiler)
         << ",\"openmp_libraries\":" << quoted(openmp_libraries)
         << ",\"compile_flags\":" << quoted(flags)

@@ -48,8 +48,7 @@ if(APPLE AND turbohap_can_probe_host AND turbohap_native_request AND turbohap_ap
         FINDHAP_PEDIGREE_MASK_BACKEND=4
         FINDHAP_POP_COMPRESS_SIGNATURE=1
         FINDHAP_M4_COHORT_ORDERED_SCAN_ORDER=2
-        FINDHAP_PEDIGREE_REMATCH=2
-        FINDHAP_LM_ADAPTIVE_POSITIONS=1)
+        FINDHAP_PEDIGREE_REMATCH=2)
     # Packed inheritance, padded counters and Standard suggestion avoidance.
     add_compile_definitions(
         FINDHAP_PACKED_INHERITANCE=1

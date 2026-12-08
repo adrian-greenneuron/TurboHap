@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <new>
 #include <set>
@@ -28,6 +29,9 @@ inline Policy parse(const std::string& value) {
     throw std::runtime_error("invalid CPU policy '" + value + "'; use auto, inherit or performance");
 }
 inline bool external_binding() {
+#if defined(__linux__) && defined(FINDHAP_NATIVE_GB10)
+    if (std::getenv("KMP_AFFINITY") || std::getenv("KMP_HW_SUBSET")) return true;
+#endif
     return std::getenv("OMP_PLACES") || std::getenv("OMP_PROC_BIND") || std::getenv("GOMP_CPU_AFFINITY");
 }
 inline std::string cpu_list(const std::vector<int>& cpus) {
@@ -81,6 +85,7 @@ struct Decision {
     std::string reason;
     bool changed = false;
 };
+inline constexpr char fast_core_reason[] = "fastest permitted core type; no added thread binding";
 inline Decision decide(Policy policy, int threads, bool external, const Topology& t) {
     if (threads < 1) throw std::runtime_error("thread count must be positive");
     Decision d{t.allowed, t.allowed, "inherited placement", false};
@@ -121,7 +126,7 @@ inline Decision decide(Policy policy, int threads, bool external, const Topology
     d.selected = best->ids;
     std::sort(d.selected.begin(), d.selected.end());
     d.changed = d.selected != d.inherited;
-    d.reason = "fastest permitted core type; no added thread binding";
+    d.reason = fast_core_reason;
     return d;
 }
 
@@ -193,7 +198,8 @@ inline Topology discover(bool) { return {}; }
 // Keep the application/rollback path testable without changing real affinity.
 // Automatic mode must also survive a transient syscall failure after discovery.
 template<class Read, class Write>
-inline Decision apply_decision(Policy policy, const Decision& d, Read read, Write write) {
+inline Decision apply_decision(Policy policy, const Decision& d, Read read, Write write,
+                               const std::function<void(const Decision&)>& after_apply = {}) {
     bool attempted = false;
     try {
         auto current = read();
@@ -210,14 +216,14 @@ inline Decision apply_decision(Policy policy, const Decision& d, Read read, Writ
             current = read();
             return {current, current, "allocation changed; original restriction restored", false};
         }
+        if (after_apply) after_apply(d);
         return d;
     } catch (const std::exception& error) {
         if (policy == Policy::performance) throw;
         std::string reason = error.what();
         if (attempted) {
-            // Restore only the inherited allocation. The kernel continues to
-            // enforce administrative restrictions, including concurrent changes.
-            try { write(d.inherited); }
+            // A scheduler may have changed the mask since our successful write.
+            try { if (read() == d.selected) write(d.inherited); }
             catch (const std::exception&) { reason += "; could not restore inherited mask"; }
         }
         std::vector<int> current;
@@ -227,7 +233,8 @@ inline Decision apply_decision(Policy policy, const Decision& d, Read read, Writ
     }
 }
 
-inline Decision start(Policy policy, int threads, bool dry_run, Topology& topology) {
+inline Decision start(Policy policy, int threads, bool dry_run, Topology& topology,
+                      const std::function<void(const Decision&)>& after_apply = {}) {
     const bool external = external_binding();
     try {
         topology = discover(qualified_platform() && policy != Policy::inherit && !external);
@@ -242,7 +249,7 @@ inline Decision start(Policy policy, int threads, bool dry_run, Topology& topolo
     }
     Decision d = decide(policy, threads, external, topology);
 #if defined(__linux__)
-    if (d.changed && !dry_run) return apply_decision(policy, d, affinity, set_affinity);
+    if (d.changed && !dry_run) return apply_decision(policy, d, affinity, set_affinity, after_apply);
 #endif
     return d;
 }

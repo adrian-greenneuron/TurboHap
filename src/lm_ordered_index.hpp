@@ -51,13 +51,9 @@ public:
 }
 
 // Bounded LM counterpart of OrderedCandidateLookup. Allele signatures stay in
-// CandidateIndex; this index stores only planes, reverse positions and 16-bit
-// tree winners. Every tree tie retains the earliest original order position.
-// Qualified native workload profiles use adaptive positions under the same
-// memory cap. Other builds keep the earlier bounded lookup and fallback.
-#ifndef FINDHAP_LM_ADAPTIVE_POSITIONS
-#define FINDHAP_LM_ADAPTIVE_POSITIONS 0
-#endif
+// CandidateIndex; this index stores only planes, reverse positions and tree
+// winners. Every tree tie retains the earliest original order position.
+// Adaptive builds widen both position arrays when the live count exceeds 65,535.
 #if FINDHAP_LM_ADAPTIVE_POSITIONS
 class LowMemoryCandidateLookup {
     mutable findhap_ordered_scan::Cache scan_;
@@ -115,9 +111,10 @@ class LowMemoryCandidateLookup {
         return hap ? read_signature_(entries_, hap) : Signature{};
     }
 public:
+    static constexpr int max_positions = 1 << 29;  // Keep tree endpoints in signed int range.
     explicit LowMemoryCandidateLookup(int width) noexcept : width_(width) {}
     static size_t storage_bound(int width, int count) {
-        if (width < 1 || width > 64 || count < 0 || count > (1 << 29)) return SIZE_MAX;
+        if (width < 1 || width > 64 || count < 0 || count > max_positions) return SIZE_MAX;
         size_t capacity = 64;
         while (capacity < size_t(count)) capacity *= 2;
         const size_t words = capacity / 64;
@@ -135,7 +132,7 @@ public:
     template<class Entries>
     bool prepare(const int* order, const int* frequencies, int count, const Entries& entries,
                  bool track_frequencies = true) {
-        if (count < 0 || count > (1 << 29)) return false;
+        if (count < 0 || count > max_positions) return false;
         if (count > UINT16_MAX && !std::holds_alternative<Wide>(positions_)) {
             // Release compact position mappings before widening. Common bit
             // planes are rebuilt in place from the authoritative current order.
@@ -310,9 +307,10 @@ class LowMemoryCandidateLookup {
         return hap ? read_signature_(entries_, hap) : Signature{};
     }
 public:
+    static constexpr int max_positions = UINT16_MAX;
     explicit LowMemoryCandidateLookup(int width) : width_(width) {}
     static size_t storage_bound(int width, int count) {
-        if (count < 0 || count > UINT16_MAX) return SIZE_MAX;
+        if (count < 0 || count > max_positions) return SIZE_MAX;
         size_t capacity = 64;
         while (capacity < size_t(count)) capacity *= 2;
         const size_t words = capacity / 64;
@@ -327,7 +325,7 @@ public:
     template<class Entries>
     bool prepare(const int* order, const int* frequencies, int count, const Entries& entries,
                  bool track_frequencies = true) {
-        if (count > UINT16_MAX) return false;
+        if (count < 0 || count > max_positions) return false;
         order_ = order; frequencies_ = frequencies; entries_ = &entries;
         read_signature_ = [](const void* pointer, int hap) -> Signature {
             const auto& value = (*static_cast<const Entries*>(pointer))[hap - 1];

@@ -1,0 +1,247 @@
+{
+  "datasets": {
+    "n1000000_m80000": {
+      "alternate_updates": {
+        "12500": {
+          "derived": {
+            "priors/hap.Xseg": {
+              "sha256": "38a8cd41542017d82f531086137c2d169d42caa13c4f8029dc15517b0082bcac",
+              "size": 100
+            },
+            "priors/hap.foundpriors": {
+              "sha256": "39d9d4dbfefad9330a03cb98390c34dc6bd12289941a03314ba4f08486105e95",
+              "size": 23605691320
+            },
+            "priors/hap.listpriors": {
+              "sha256": "c66a624398b3fce9f704e588ddc886a8eec7d29b242418609016ca345bfbfd5a",
+              "size": 17558626677
+            },
+            "seed/genotypes.txt": {
+              "sha256": "52fb3d8ab47eb6b5a05fb625b86dd68c5e1af1449f11eed2867ee0968f31d89c",
+              "size": 62099125000
+            },
+            "seed/pedigree.file": {
+              "sha256": "d3ab89fbeecc037b3abfd479a211442f3ad5ac34ad88cccdd06e8720ab15c31e",
+              "size": 88305360
+            },
+            "update/genotypes.txt": {
+              "sha256": "aa387ce246aea887c8178ca740cab713b37c262acdb005f1cf445cf29a7d1785",
+              "size": 926875000
+            }
+          },
+          "new_animals": 12500,
+          "workloads": {
+            "update": {
+              "SHA256SUMS": {
+                "sha256": "b95c184fd3afed9560a7ff3908fa4ed6fc148918e4927e619dca69f5ad8f35c6",
+                "size": 562
+              }
+            }
+          }
+        }
+      },
+      "animals": 1000000,
+      "archive": "turbohap_n1000000_m80000_111126.zip",
+      "archive_identity": {
+        "sha256": "1d0ae908b148766b826a05865ceb95b1a5ee0b78b1386e85111b1d7d609f8a7a",
+        "size": 14326951813
+      },
+      "derived": {
+        "priors/hap.Xseg": {
+          "sha256": "ce7c04bed0bca3086482d911e3c3ee3e0a8a2b48e3402397d79814f1a5c679b2",
+          "size": 100
+        },
+        "priors/hap.foundpriors": {
+          "sha256": "4065c58846008584e08322cde5d48bf2a2619db9fed54e1276414b14462d6777",
+          "size": 22670810446
+        },
+        "priors/hap.listpriors": {
+          "sha256": "f473cccbc9736af63b34392a640f3daaac55d1373ae59d83f7966bd04c04729d",
+          "size": 16966622353
+        },
+        "seed/genotypes.txt": {
+          "sha256": "189a1a3b5db707e2356650e2754eae3092b669d8a1aa835552c2d5928fe6f99a",
+          "size": 59318500000
+        },
+        "seed/pedigree.file": {
+          "sha256": "1626f65f4d8637e7169237c7bbf418aa9c71e7613ed4bff98fac0f873af4b133",
+          "size": 84507072
+        },
+        "update/genotypes.txt": {
+          "sha256": "e0bf7d8f96f76cbaea39deb7cb9ea05ef98a0701d29def0d80f2d099b14e0e2e",
+          "size": 3707500000
+        }
+      },
+      "loci": 80000,
+      "new_animals": 50000,
+      "source": {
+        "chromosome.data": {
+          "sha256": "b6c5974f39ce97f671f639a030f29923a58891aa4a291ba6d09c60aaec3d63d9",
+          "size": 3760448
+        },
+        "findhap.options": {
+          "sha256": "c60c9ba3ef8dde954e0f09e6c03fd117408700e1793414551ed463af5a67a6be",
+          "size": 103
+        },
+        "genotypes.txt": {
+          "sha256": "f17377184f5f6985cefe182c9637fcd778ea6fe2e2edefd4285d662304898c81",
+          "size": 63026000000
+        },
+        "pedigree.file": {
+          "sha256": "3451fee448b89252fb070b2ce42a38d84a244c30d34f74166e654a30a45c5383",
+          "size": 90042888
+        }
+      },
+      "workloads": {
+        "update": {
+          "SHA256SUMS": {
+            "sha256": "f3e00ff261deffc5b09357e27519c5436746e51d904ef649df26425b10822376",
+            "size": 562
+          },
+          "new_animals": 50000,
+          "returning_genotypes": 0
+        }
+      }
+    },
+    "n250000_m20000": {
+      "animals": 250000,
+      "archive": "turbohap_n250000_m20000_111126.zip",
+      "archive_identity": {
+        "sha256": "b4899fe68313de0995de39042297c68de83d3f81bad692d6d5a89ce4366cb3f0",
+        "size": 909819460
+      },
+      "derived": {
+        "priors/hap.Xseg": {
+          "sha256": "3216cb9d634cdf1a4f9434cde357410a615c3184af9c067c4f683582b70efcd6",
+          "size": 100
+        },
+        "priors/hap.foundpriors": {
+          "sha256": "d2eb73aa58cb520fcde381b54f13aa0950388529aa5822be4b821885f0ba010d",
+          "size": 1754798161
+        },
+        "priors/hap.listpriors": {
+          "sha256": "d75e18c0d3881dd460c620ec208f06cea9a3e08a72f8081b74fdf2c086d94682",
+          "size": 4407296755
+        },
+        "seed/genotypes.txt": {
+          "sha256": "7b5f3a3c12407a71ddf079dbc15597ee18f116f1f2a5ad926c6813fabc129349",
+          "size": 3715025000
+        },
+        "seed/pedigree.file": {
+          "sha256": "26c106e998512cd242ddb4c99e9b0957234cdc4277b7f272be0e55ba2c65a761",
+          "size": 21128796
+        },
+        "update/genotypes.txt": {
+          "sha256": "260891e207ae28f3079bbedd13f93e8f1c7f6977931718682476c5874034d399",
+          "size": 232475000
+        }
+      },
+      "loci": 20000,
+      "new_animals": 12500,
+      "source": {
+        "chromosome.data": {
+          "sha256": "37c5686a2a7805965c10324016eddaef726309dbd0f6ae3a466e06359798ab4a",
+          "size": 900414
+        },
+        "findhap.options": {
+          "sha256": "ec610e6e3a2f9f45a864ef72595fdeb0e68ccdd469e0cb9262f1fbff7f7c5aa5",
+          "size": 103
+        },
+        "genotypes.txt": {
+          "sha256": "2d28a78a0b6ae73f7d1815cfe57b98e0114aa7bd673ab6b3bf250b97347cbfe6",
+          "size": 3947500000
+        },
+        "pedigree.file": {
+          "sha256": "bca32f7ebb132627925e17b70b0332aadfd5985a9cb4cab256e39f81e72130dc",
+          "size": 22508928
+        }
+      },
+      "workloads": {
+        "update": {
+          "SHA256SUMS": {
+            "sha256": "f84b12b1ba552b27827b21b97466dde2628457a517c81c2db1d219c2708c8226",
+            "size": 562
+          },
+          "new_animals": 12500,
+          "returning_genotypes": 0
+        }
+      }
+    },
+    "n250000_m80000": {
+      "animals": 250000,
+      "archive": "turbohap_n250000_m80000_111126.zip",
+      "archive_identity": {
+        "sha256": "f0f80c427d6023624e95c6bcb6bf29849c9ddec6415d82a38c14c57aaa080b52",
+        "size": 3578630337
+      },
+      "derived": {
+        "priors/hap.Xseg": {
+          "sha256": "c414aa3035f55091a999839e07db9cb3886e8eade3dfa123325817fcb407a92d",
+          "size": 100
+        },
+        "priors/hap.foundpriors": {
+          "sha256": "70b7035f19695f58edcd30af5162b22a0b9992f2b78f7949747716537f3b1706",
+          "size": 5626519522
+        },
+        "priors/hap.listpriors": {
+          "sha256": "7fa41246f36dc7f91201a16862c32419d734b2a90a18651c57193c5a97d581db",
+          "size": 6597749114
+        },
+        "seed/genotypes.txt": {
+          "sha256": "71134f42600d4b690488a71410e933cd56d71455bf38a9e782586128fb7203de",
+          "size": 14829625000
+        },
+        "seed/pedigree.file": {
+          "sha256": "26c106e998512cd242ddb4c99e9b0957234cdc4277b7f272be0e55ba2c65a761",
+          "size": 21128796
+        },
+        "update/genotypes.txt": {
+          "sha256": "e171809b3f29e336c15eeb4d6a2ddd662e644ac48e35edc345f00ad420840ec4",
+          "size": 926875000
+        }
+      },
+      "loci": 80000,
+      "new_animals": 12500,
+      "source": {
+        "chromosome.data": {
+          "sha256": "5e7d5d3daeadc86fd198d57dfd196a8cdde1d19632bff11f37a81570a3bece6b",
+          "size": 3760448
+        },
+        "findhap.options": {
+          "sha256": "39a5da12b4c1d3a15da5242be84bfe7122eee3f5e0715664c4d6949efa71d257",
+          "size": 102
+        },
+        "genotypes.txt": {
+          "sha256": "e2774367462f076437a56e971724fd9ce3aa5df274e636f5743837376e589425",
+          "size": 15756500000
+        },
+        "pedigree.file": {
+          "sha256": "bca32f7ebb132627925e17b70b0332aadfd5985a9cb4cab256e39f81e72130dc",
+          "size": 22508928
+        }
+      },
+      "workloads": {
+        "resubmit-all": {
+          "SHA256SUMS": {
+            "sha256": "cdb3266e94392065a8a24ef42db4aae01aeddd903b1710aa33f177176cf63f84",
+            "size": 562
+          },
+          "new_animals": 12500,
+          "returning_genotypes": 237500
+        },
+        "update": {
+          "SHA256SUMS": {
+            "sha256": "42f6067c74e46e972854ec56befcfc5c374e41bef668602f3131a2effec47ece",
+            "size": 562
+          },
+          "new_animals": 12500,
+          "returning_genotypes": 0
+        }
+      }
+    }
+  },
+  "recipe_version": 2,
+  "seed_program": "TurboHap v1.8.0 Standard",
+  "seed_threads": 20,
+  "source_doi": "10.5281/zenodo.24144449"
+}

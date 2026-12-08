@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.9.0 — 8 December 2026
+
+- Faster updates using a previous haplotype reference in both modes. [Prior benchmarks and input preparation](docs/turbohap_prior_benchmarks_061226.md)
+- Both modes recognise single-crossover matches directly during pedigree matching, preserving the existing scoring and choice of haplotype.
+- LM can store haplotype identifiers in three bytes when two bytes are too few. Its population-matching index grows with the number of candidates, up to the configured haplotype capacity.
+- On Linux, Standard and LM request small pages for sparsely used haplotype tables in from-scratch runs. This reduces peak memory on systems that otherwise allocate huge pages for those tables.
+- Standard and LM now store both parental inheritance codes in one byte per pedigree animal and segment by default, including in portable builds.
+- TurboHap checks the length of regular output files before trimming them. On XFS this can avoid waiting for pending writes when the file already has the correct length.
+- On the DGX Spark, automatic CPU placement now keeps all workers on the selected cores in two-thread runs.
+- Fresh Linux builds try five recommended compilers in order of preference: Clang 22, Clang 21, Clang 20, GCC 16 and GCC 15. If none is usable, CMake warns and continues with a fallback. An explicit compiler choice takes precedence.
+- Updated the [nine-dataset benchmarks](docs/turbohap_benchmarks_051226.md), [comparison with v1.8.0](docs/turbohap_release_comparison_051226.md) and [ten-release history](docs/turbohap_release_history_051226.md). [v1.9.0 release notes](docs/turbohap_release_notes_051226.md)
+
 ## 1.8.0 — 1 December 2026
 
 - Standard and LM store four previous-stage haplotype calls per byte, with AVX2 or AVX-512BW unpacking on supported x86 builds. LM also avoids a second copy of genotyped animals’ haplotype assignments.
@@ -7,7 +19,7 @@
 - Both modes format the haplotype library and inheritance records in parallel, preserving record order.
 - Modern console mode skips the genome-wide genotype tally used only for the legacy console table.
 - Native Linux builds prefer Clang with LLVM OpenMP and fall back to GCC.
-- Updated the [nine-dataset benchmarks](docs/turbohap_benchmarks_011226.md), [comparison with v1.7.0](docs/turbohap_release_comparison_011226.md) and [nine-release history](docs/turbohap_release_history_011226.md). [v1.8.0 release notes](docs/turbohap_release_notes_011226.md)
+- Updated the [nine-dataset benchmarks](https://github.com/adrian-greenneuron/TurboHap/blob/v1.8.0/docs/turbohap_benchmarks_011226.md), [comparison with v1.7.0](https://github.com/adrian-greenneuron/TurboHap/blob/v1.8.0/docs/turbohap_release_comparison_011226.md) and [nine-release history](https://github.com/adrian-greenneuron/TurboHap/blob/v1.8.0/docs/turbohap_release_history_011226.md). [v1.8.0 release notes](https://github.com/adrian-greenneuron/TurboHap/blob/v1.8.0/docs/turbohap_release_notes_011226.md)
 
 ## 1.7.0 — 23 November 2026
 

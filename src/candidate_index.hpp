@@ -8,10 +8,7 @@
 #include "platform_policy.hpp"
 #include "neon_bits.hpp"
 #include "bit_extract.hpp"
-#ifndef FINDHAP_LM_ORDERED_BYTES
-#define FINDHAP_LM_ORDERED_BYTES 0
-#endif
-#if defined(FINDHAP_HIGH_MEMORY) || (defined(FINDHAP_LOW_MEMORY) && FINDHAP_LM_ORDERED_BYTES > 0)
+#if defined(FINDHAP_HIGH_MEMORY) || (defined(FINDHAP_LOW_MEMORY) && FINDHAP_LM_ORDERED_BYTES != 0)
 #define FINDHAP_USE_ORDERED 1
 #else
 #define FINDHAP_USE_ORDERED 0
@@ -23,6 +20,8 @@
 #include <memory>
 #include "high_memory_index.hpp"
 #if defined(FINDHAP_LOW_MEMORY)
+#include <atomic>
+#include <cstdio>
 #include "lm_ordered_index.hpp"
 #endif
 #endif
@@ -99,6 +98,17 @@ private:
 #if FINDHAP_USE_ORDERED
     std::unique_ptr<ActiveOrderedLookup> ordered_;
     bool ordered_disabled_ = false;
+#ifdef FINDHAP_LOW_MEMORY
+    ActiveOrderedLookup* fallback(int count, const char* reason) {
+        ordered_.reset();
+        ordered_disabled_ = true;
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set(std::memory_order_relaxed))
+            std::fprintf(stderr, "TurboHap LM warning: using the exact population scan for a "
+                         "segment with %d candidate positions (%s).\n", count, reason);
+        return nullptr;
+    }
+#endif
 #endif
 
 public:
@@ -491,23 +501,40 @@ public:
     }
 #if FINDHAP_USE_ORDERED
     ActiveOrderedLookup* ordered(const int* order, const int* frequencies, int count,
-                                    bool track_frequencies = true) {
+                                 bool track_frequencies = true
+#ifdef FINDHAP_LOW_MEMORY
+                                 , int maxhap = ActiveOrderedLookup::max_positions
+#endif
+                                 ) {
         // Small libraries fit the compact signature scan well; amortise the
         // larger ordered bitmap and frequency tree only over longer searches.
         if (count < FINDHAP_ORDERED_MIN_HAPS) return nullptr;
         if (ordered_disabled_) return nullptr;
-#if defined(FINDHAP_LOW_MEMORY) && FINDHAP_LM_ORDERED_BYTES > 0
-        if (ActiveOrderedLookup::storage_bound(width_, count) > FINDHAP_LM_ORDERED_BYTES) {
-            ordered_disabled_ = true;
-            ordered_.reset();
-            return nullptr;
-        }
+#ifdef FINDHAP_LOW_MEMORY
+        // storage_bound(width_, count) is monotone in count. Limiting the live
+        // count to maxhap bounds the index without reserving its worst-case size.
+        if (count > ActiveOrderedLookup::max_positions)
+            return fallback(count, "this build's index position range was exceeded");
+        if (count > maxhap)
+            return fallback(count, "the segment exceeds the configured maxhap");
+#if FINDHAP_LM_ORDERED_BYTES > 0
+        if (ActiveOrderedLookup::storage_bound(width_, count) > FINDHAP_LM_ORDERED_BYTES)
+            return fallback(count, "the build's index memory limit was reached");
 #endif
+        try {
+            if (!ordered_) ordered_ = std::make_unique<ActiveOrderedLookup>(width_);
+            if (!ordered_->prepare(order, frequencies, count, entries_, track_frequencies))
+                return fallback(count, "the candidate order could not be indexed");
+        } catch (const std::bad_alloc&) {
+            return fallback(count, "index allocation failed; additional job memory may help");
+        }
+#else
         if (!ordered_) ordered_ = std::make_unique<ActiveOrderedLookup>(width_);
         if (!ordered_->prepare(order, frequencies, count, entries_, track_frequencies)) {
             ordered_disabled_ = true;
             ordered_.reset();
         }
+#endif
         return ordered_.get();
     }
     void frequency_changed(int haplotype) {

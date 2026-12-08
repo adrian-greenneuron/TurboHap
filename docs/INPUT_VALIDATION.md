@@ -1,6 +1,6 @@
 # Checking TurboHap input files
 
-Green Neuron AI · TurboHap v1.8.0
+Green Neuron AI · TurboHap v1.9.0
 
 `turbohap-validate-inputs` examines the complete supported input set before
 inference. It collects structural errors and cross-file inconsistencies into
@@ -16,7 +16,7 @@ From the extracted source directory, using the normal Linux build below.
 On macOS, the [Mac installer](../MACOS.md) also installs the auditor. Use `~/Applications/TurboHap/bin/turbohap-validate-inputs` in place of the Linux build path:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target turbohap-validate-inputs
 
 # Read-only audit with a human-readable summary on stdout:

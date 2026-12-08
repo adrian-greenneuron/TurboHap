@@ -1,23 +1,29 @@
 #pragma once
 #include "macos_build_profile.hpp"
-// Standalone and explicitly targeted builds retain the compiler model. A native
-// qualification build may supply a CPUID identity after probing the real kernels.
-#if defined(__graniterapids__) || defined(FINDHAP_PROBED_GRANITE)
+// Prefer the verified host over any older CPU name the compiler uses for tuning.
+#if defined(FINDHAP_X86_SKIP_COMPILER_MODEL) || defined(FINDHAP_PROBED_CASCADE) || defined(FINDHAP_PROBED_ICE) || defined(FINDHAP_PROBED_SAPPHIRE) || \
+    defined(FINDHAP_PROBED_EMERALD) || defined(FINDHAP_PROBED_GRANITE) || defined(FINDHAP_PROBED_MILAN) || \
+    defined(FINDHAP_PROBED_GENOA) || defined(FINDHAP_PROBED_TURIN)
+#define TURBOHAP_USE_COMPILER_MODEL 0
+#else
+#define TURBOHAP_USE_COMPILER_MODEL 1
+#endif
+#if (TURBOHAP_USE_COMPILER_MODEL && defined(__graniterapids__)) || defined(FINDHAP_PROBED_GRANITE)
 #define TURBOHAP_TARGET_GRANITE 1
 #else
 #define TURBOHAP_TARGET_GRANITE 0
 #endif
-#if defined(__cascadelake__) || defined(FINDHAP_PROBED_CASCADE)
+#if (TURBOHAP_USE_COMPILER_MODEL && defined(__cascadelake__)) || defined(FINDHAP_PROBED_CASCADE)
 #define TURBOHAP_TARGET_CASCADE 1
 #else
 #define TURBOHAP_TARGET_CASCADE 0
 #endif
-#if defined(__znver4__) || defined(__znver5__) || defined(FINDHAP_PROBED_TURIN)
+#if (TURBOHAP_USE_COMPILER_MODEL && (defined(__znver4__) || defined(__znver5__))) || defined(FINDHAP_PROBED_TURIN)
 #define TURBOHAP_TARGET_ZEN45 1
 #else
 #define TURBOHAP_TARGET_ZEN45 0
 #endif
-#if defined(__znver3__) || defined(FINDHAP_PROBED_MILAN)
+#if (TURBOHAP_USE_COMPILER_MODEL && defined(__znver3__)) || defined(FINDHAP_PROBED_MILAN)
 #define TURBOHAP_TARGET_MILAN 1
 #else
 #define TURBOHAP_TARGET_MILAN 0
@@ -33,21 +39,21 @@
 #endif
 // The qualified Intel server targets share matching and storage kernels. Enable them only
 // when the toolchain exposes every instruction required by the wide profile.
-#if defined(__linux__) && defined(__x86_64__) && (defined(__sapphirerapids__) || defined(FINDHAP_PROBED_SAPPHIRE)) && \
-    !defined(FINDHAP_PROBED_EMERALD) && !defined(__emeraldrapids__) && \
+#if defined(__linux__) && defined(__x86_64__) && ((TURBOHAP_USE_COMPILER_MODEL && defined(__sapphirerapids__)) || defined(FINDHAP_PROBED_SAPPHIRE)) && \
+    !(TURBOHAP_USE_COMPILER_MODEL && defined(__emeraldrapids__)) && \
     defined(__AVX2__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__BMI2__)
 #define TURBOHAP_NATIVE_SAPPHIRE_RAPIDS 1
 #else
 #define TURBOHAP_NATIVE_SAPPHIRE_RAPIDS 0
 #endif
-#if defined(__linux__) && defined(__x86_64__) && (defined(__emeraldrapids__) || defined(FINDHAP_PROBED_EMERALD)) && \
+#if defined(__linux__) && defined(__x86_64__) && ((TURBOHAP_USE_COMPILER_MODEL && defined(__emeraldrapids__)) || defined(FINDHAP_PROBED_EMERALD)) && \
     defined(__AVX2__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__BMI2__)
 #define TURBOHAP_NATIVE_EMERALD_RAPIDS 1
 #else
 #define TURBOHAP_NATIVE_EMERALD_RAPIDS 0
 #endif
 #define TURBOHAP_NATIVE_SAPPHIRE_OR_EMERALD (TURBOHAP_NATIVE_SAPPHIRE_RAPIDS || TURBOHAP_NATIVE_EMERALD_RAPIDS)
-#if defined(__linux__) && defined(__x86_64__) && (defined(__icelake_server__) || defined(FINDHAP_PROBED_ICE)) && \
+#if defined(__linux__) && defined(__x86_64__) && ((TURBOHAP_USE_COMPILER_MODEL && defined(__icelake_server__)) || defined(FINDHAP_PROBED_ICE)) && \
     defined(__AVX2__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__BMI2__)
 #define TURBOHAP_NATIVE_ICE_LAKE 1
 #else
@@ -237,7 +243,12 @@
 #error "PEXT signature extraction requires a BMI2 native target"
 #endif
 #ifndef FINDHAP_LM_ADAPTIVE_POSITIONS
-#define FINDHAP_LM_ADAPTIVE_POSITIONS TURBOHAP_WORKLOAD_PROFILE
+// The position width depends on the live segment, independently of SIMD support.
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
+#define FINDHAP_LM_ADAPTIVE_POSITIONS 1
+#else
+#define FINDHAP_LM_ADAPTIVE_POSITIONS 0
+#endif
 #endif
 // One source tree, native compile-time selection. Build on the target CPU.
 // Keep unqualified instruction sets out of portable targets. This does not
@@ -412,10 +423,10 @@
 #define FINDHAP_BUFFER_INHERIT 0
 #endif
 #endif
-// The cap includes page rounding per concurrently active population worker;
-// it is independent of animals, loci and user haplotype capacity.
+// Negative selects live growth up to the run's maxhap. A positive build
+// override caps the optional index in bytes per worker. Zero disables it.
 #ifndef FINDHAP_LM_ORDERED_BYTES
-#define FINDHAP_LM_ORDERED_BYTES 4194304
+#define FINDHAP_LM_ORDERED_BYTES -1
 #endif
 
 // 29 October confirmation: output on Granite Rapids/native V2, and on the

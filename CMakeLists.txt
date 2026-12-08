@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 include(cmake/LinuxCompiler.cmake)
-project(TurboHap VERSION 1.8.0 LANGUAGES CXX)
+project(TurboHap VERSION 1.9.0 LANGUAGES CXX)
+turbohap_report_linux_compiler()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    # In GCC 8, the C++17 filesystem implementation is a separate archive.
+    link_libraries(stdc++fs)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,11 +25,13 @@ elseif(DEFINED CMAKE_CXX_FLAGS_RELEASE AND NOT DEFINED FINDHAP_RELEASE_FLAGS)
         set(turbohap_explicit_flags TRUE)
     endif()
 endif()
-set(turbohap_user_target_flags "${CMAKE_CXX_FLAGS}")
+string(STRIP "${CMAKE_CXX_COMPILER_ARG1} ${CMAKE_CXX_FLAGS}" turbohap_common_flags)
+set(turbohap_user_target_flags "${turbohap_common_flags}")
 if(turbohap_explicit_flags)
     string(APPEND turbohap_user_target_flags " ${FINDHAP_RELEASE_FLAGS}")
 endif()
-if(turbohap_explicit_flags OR CMAKE_CXX_FLAGS MATCHES "(^| )-(march|mcpu)=")
+turbohap_check_target_flags("${turbohap_user_target_flags}" turbohap_explicit_target)
+if(turbohap_explicit_flags OR turbohap_explicit_target)
     set(turbohap_native_request FALSE)
     string(TOUPPER "${FINDHAP_MAC_COHORT_PROFILE}" turbohap_requested_mac_profile)
     if(turbohap_can_probe_host AND (turbohap_user_target_flags MATCHES "(^| )-(march|mcpu)=native( |$)"
@@ -35,7 +42,7 @@ if(turbohap_explicit_flags OR CMAKE_CXX_FLAGS MATCHES "(^| )-(march|mcpu)=")
 endif()
 include(cmake/MacOSDefaults.cmake)
 
-if(NOT turbohap_can_probe_host OR CMAKE_CXX_FLAGS MATCHES "(^| )-(march|mcpu)=")
+if(NOT turbohap_can_probe_host OR turbohap_explicit_target)
     string(REPLACE "${turbohap_default_cpu_flag} " "" FINDHAP_DEFAULT_RELEASE_FLAGS "${FINDHAP_DEFAULT_RELEASE_FLAGS}")
 endif()
 if(FINDHAP_PORTABLE_BUILD AND turbohap_user_target_flags MATCHES "(^| )-(march|mcpu|mtune)=")
@@ -44,7 +51,39 @@ endif()
 if(NOT turbohap_can_probe_host AND turbohap_user_target_flags MATCHES "(^| )-(march|mcpu|mtune)=native( |$)")
     message(FATAL_ERROR "A cross or portable build needs a declared target; native tuning would describe the build machine.")
 endif()
+# Validate all configurations the generator can build (including Debug on
+# multi-config generators), before using any optional ISA in a recipe.
+set(turbohap_enabled_configs ${CMAKE_CONFIGURATION_TYPES} ${CMAKE_BUILD_TYPE})
+list(REMOVE_DUPLICATES turbohap_enabled_configs)
+foreach(config IN LISTS turbohap_enabled_configs)
+    string(TOUPPER "${config}" key)
+    turbohap_check_target_flags("${CMAKE_CXX_FLAGS_${key}}" config_has_target)
+    if((CMAKE_CROSSCOMPILING OR FINDHAP_PORTABLE_BUILD) AND CMAKE_CXX_FLAGS_${key} MATCHES "(^| )-(march|mcpu|mtune)=native( |$)")
+        message(FATAL_ERROR "A cross or portable build needs an explicit target for ${config}")
+    endif()
+endforeach()
 find_package(OpenMP REQUIRED)
+include(CMakePushCheckState)
+include(CheckCXXSourceCompiles)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_CXX)
+unset(turbohap_openmp_language CACHE)
+check_cxx_source_compiles([=[
+    #ifndef _OPENMP
+    #error OpenMP language support is required
+    #endif
+    #include <omp.h>
+    int main() {
+        int workers = 0;
+        #pragma omp parallel reduction(+:workers)
+        workers += omp_get_thread_num() + 1;
+        return workers == 0;
+    }
+]=] turbohap_openmp_language)
+cmake_pop_check_state()
+if(NOT turbohap_openmp_language)
+    message(FATAL_ERROR "The selected OpenMP flags and runtime must enable C++ OpenMP directives")
+endif()
 include(cmake/PhaseBufferDefaults.cmake)
 include(cmake/MacCohortProfile.cmake)
 include(cmake/SelectCpuRecipe.cmake)
@@ -54,10 +93,26 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         set(FINDHAP_LAST_AUTO_FLAGS "${FINDHAP_RELEASE_FLAGS}" CACHE INTERNAL "Last automatically selected flags")
     endif()
     set(CMAKE_CXX_FLAGS_RELEASE "${FINDHAP_RELEASE_FLAGS}")
+    # All supported configurations must round intermediate products separately.
+    # Preserve the original qualified Release command when it already does so.
+    foreach(config IN LISTS turbohap_enabled_configs)
+        string(TOUPPER "${config}" key)
+        set(flags "${turbohap_common_flags} ${CMAKE_CXX_FLAGS_${key}}")
+        separate_arguments(options NATIVE_COMMAND "${flags}")
+        set(contraction "")
+        foreach(option IN LISTS options)
+            if(option MATCHES "^-ffp-contract=(.+)$")
+                set(contraction "${CMAKE_MATCH_1}")
+            elseif(option MATCHES "^(-Ofast|-ffast-math|-funsafe-math-optimizations|-fassociative-math|-ffinite-math-only|-ffp-model=(fast|aggressive))$")
+                message(FATAL_ERROR "${config}: ${option} is incompatible with TurboHap's numerical output contract")
+            endif()
+        endforeach()
+        if(NOT contraction STREQUAL "off")
+            string(APPEND CMAKE_CXX_FLAGS_${key} " -ffp-contract=off")
+        endif()
+    endforeach()
 endif()
-if(FINDHAP_QUALIFIED_APPLE_M4)
-    add_compile_definitions(FINDHAP_NATIVE_APPLE_M4PRO=1)
-endif()
+
 
 # C++17 support alone does not guarantee a linked floating-point overload.
 function(findhap_probe_float_format)
@@ -120,6 +175,10 @@ endif()
 # Resolve qualified ARM profiles at build time. GCC13 recognises V2 but not
 # GB10, so native Linux Spark builds also use the exact firmware product ID.
 # This selects code paths only; it does not select or bind execution cores.
+get_directory_property(turbohap_before_profile COMPILE_DEFINITIONS)
+if(FINDHAP_QUALIFIED_APPLE_M4)
+    add_compile_definitions(FINDHAP_NATIVE_APPLE_M4PRO=1)
+endif()
 include(cmake/NativeProfile.cmake)
 get_directory_property(turbohap_native_definitions COMPILE_DEFINITIONS)
 # Google Axion and Jetson Orin share matching, storage and output settings.
@@ -139,7 +198,6 @@ if("FINDHAP_NATIVE_NEOVERSE_V2=1" IN_LIST turbohap_native_definitions OR
         FINDHAP_ORDERED_SCAN_ORDER=2
         FINDHAP_PROGENY_SEGMENT_OWNED=1
         FINDHAP_PEDIGREE_REMATCH=2
-        FINDHAP_LM_ADAPTIVE_POSITIONS=1
         FINDHAP_PACKED_INHERITANCE=1
         FINDHAP_NHAP_STRIDE=16
         FINDHAP_AXION_STD_SNAPSHOT=1
@@ -156,6 +214,18 @@ if(FINDHAP_WORKLOAD_OPTIMISATIONS AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_
         AND "FINDHAP_NATIVE_GB10=1" IN_LIST turbohap_native_definitions)
     add_compile_definitions(FINDHAP_WORKLOAD_OPTIMISATIONS=1)
 endif()
+# The linked host probes above qualify Release flags only. Other configurations
+# retain their own compiler target and its compile-time ISA checks.
+get_directory_property(turbohap_profile_definitions COMPILE_DEFINITIONS)
+list(REMOVE_ITEM turbohap_profile_definitions ${turbohap_before_profile})
+set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "${turbohap_before_profile}")
+foreach(def IN LISTS turbohap_profile_definitions)
+    if(CMAKE_CONFIGURATION_TYPES)
+        add_compile_definitions("$<$<CONFIG:Release>:${def}>")
+    elseif(CMAKE_BUILD_TYPE MATCHES "^[Rr][Ee][Ll][Ee][Aa][Ss][Ee]$")
+        add_compile_definitions("${def}")
+    endif()
+endforeach()
 set(FINDHAP_INDEX_MIN_LENGTH 16 CACHE STRING "Minimum exact-index segment length")
 add_compile_definitions(FINDHAP_INDEX_MIN_LENGTH=${FINDHAP_INDEX_MIN_LENGTH})
 
@@ -225,7 +295,7 @@ set(turbohap_configurations Debug Release RelWithDebInfo MinSizeRel ${CMAKE_BUIL
 list(REMOVE_DUPLICATES turbohap_configurations)
 foreach(config IN LISTS turbohap_configurations)
     string(TOUPPER "${config}" key)
-    set(actual_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${key}}")
+    set(actual_flags "${turbohap_common_flags} ${CMAKE_CXX_FLAGS_${key}}")
     string(REPLACE "\\" "\\\\" actual_flags "${actual_flags}")
     string(REPLACE "\"" "\\\"" actual_flags "${actual_flags}")
     string(APPEND turbohap_actual_flags "$<$<CONFIG:${config}>:${actual_flags}>")
@@ -235,12 +305,21 @@ foreach(config IN LISTS turbohap_configurations)
             (turbohap_host_model STREQUAL "orin" AND actual_flags MATCHES "(^| )-mcpu=cortex-a78ae( |$)")))
         set(config_native true)
     endif()
+    if(key STREQUAL "RELEASE")
+        set(profile_for_config "${turbohap_profile_reason}")
+        set(recipe_for_config "${turbohap_recipe_reason}")
+    else()
+        set(profile_for_config "compiler-target policy for ${config}; no Release profile applied")
+        set(recipe_for_config "configuration-specific compiler flags")
+    endif()
+    string(APPEND turbohap_actual_profile "$<$<CONFIG:${config}>:${profile_for_config}>")
+    string(APPEND turbohap_actual_recipe "$<$<CONFIG:${config}>:${recipe_for_config}>")
     string(APPEND turbohap_actual_native "$<$<CONFIG:${config}>:${config_native}>")
 endforeach()
-file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/generated/$<CONFIG>/TurboHapConfigIdentity.hpp" CONTENT
-"#pragma once\nnamespace turbohap_build {\ninline constexpr const char* flags = \"${turbohap_actual_flags}\";\ninline constexpr bool native = ${turbohap_actual_native};\n}\n")
 get_directory_property(TURBOHAP_COMPILE_DEFINITIONS COMPILE_DEFINITIONS)
-foreach(identity_field turbohap_host_identity turbohap_host_features turbohap_profile_reason turbohap_recipe_reason TURBOHAP_VERSION_LABEL TURBOHAP_OPENMP_NAMES TURBOHAP_COMPILE_DEFINITIONS)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/generated/$<CONFIG>/TurboHapConfigIdentity.hpp" CONTENT
+"#pragma once\nnamespace turbohap_build {\ninline constexpr const char* flags = \"${turbohap_actual_flags}\";\ninline constexpr const char* profile_reason = \"${turbohap_actual_profile}\";\ninline constexpr const char* recipe_reason = \"${turbohap_actual_recipe}\";\ninline constexpr const char* features = \"${TURBOHAP_COMPILE_DEFINITIONS}\";\ninline constexpr bool native = ${turbohap_actual_native};\n}\n")
+foreach(identity_field turbohap_host_identity turbohap_host_features TURBOHAP_VERSION_LABEL TURBOHAP_OPENMP_NAMES)
     string(REPLACE "\\" "\\\\" ${identity_field} "${${identity_field}}")
     string(REPLACE "\"" "\\\"" ${identity_field} "${${identity_field}}")
 endforeach()

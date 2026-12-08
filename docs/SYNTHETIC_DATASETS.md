@@ -1,6 +1,6 @@
 # Synthetic datasets for the TurboHap benchmarks
 
-TurboHap v1.5.0 through v1.8.0 use the same nine simulated dairy-cattle genotype datasets. The workloads
+TurboHap v1.5.0 through v1.9.0 use the same nine simulated dairy-cattle genotype datasets. The workloads
 combine uneven marker spacing, two overlapping SNP panels, multigeneration
 pedigrees, incomplete parent records and genotyping errors. These features
 give phasing and imputation a mix of densely and sparsely observed segments,
@@ -12,6 +12,8 @@ Uneven marker loads change how work is divided across chromosomes. Family
 structure affects which matches can be resolved from ancestors; unassayed
 loci and no-calls reduce the evidence available for each match. Haplotype
 diversity affects how many distinct patterns the software must store and search.
+
+The [five benchmarks with prior haplotypes](turbohap_prior_benchmarks_061226.md#recreate-the-inputs) reuse three of these datasets. The source package includes the preparation script and expected checksums.
 
 ## Animals, chromosomes and marker panels
 

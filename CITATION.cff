@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "TurboHap: fast, compatible haplotype phasing and genotype imputation"
 message: "Please cite TurboHap and the original FindHap method when using this software."
 type: software
-version: 1.8.0
-date-released: 2026-12-01
+version: 1.9.0
+date-released: 2026-12-08
 authors:
   - family-names: Carr
     given-names: Adrian R.

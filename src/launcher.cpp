@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <unistd.h>
@@ -24,6 +25,56 @@ namespace findhap_standard { int run(int argc, char* argv[]); }
 namespace findhap_low_memory { int run(int argc, char* argv[]); }
 namespace findhap_dynamic_standard { int run(int argc, char* argv[]); }
 namespace findhap_dynamic_low_memory { int run(int argc, char* argv[]); }
+
+#if defined(__linux__) && defined(FINDHAP_NATIVE_GB10)
+// libomp can remember the original allocation at the first thread-count query.
+// A fresh runtime inherits the verified Linux mask, including for future teams.
+static constexpr char spark_restart[] = "TURBOHAP_INTERNAL_SPARK_PLACEMENT";
+
+struct SparkPlacement {
+    findhap::ThreadRequest request;
+    std::string inherited, selected;
+};
+
+static SparkPlacement take_spark_placement() {
+    const char* marker = std::getenv(spark_restart);
+    if (!marker) return {};
+    std::istringstream state(marker);
+    if (::unsetenv(spark_restart) != 0)
+        throw std::system_error(errno, std::generic_category(), "cannot clear Spark placement restart");
+    long pid;
+    SparkPlacement saved;
+    if (state >> pid >> saved.request.openmp_limit >> saved.request.effective >> saved.inherited >> saved.selected &&
+        pid == getpid() && saved.request.effective > 0 && saved.request.effective <= saved.request.openmp_limit)
+        return saved;
+    return {};
+}
+
+static findhap::placement::Decision start_spark_workers(findhap::placement::Policy policy, bool dry_run,
+        findhap::placement::Topology& topology, const SparkPlacement& saved, char* const original[]) {
+    using namespace findhap::placement;
+    const auto request = findhap::startup_thread_request;
+    if (saved.request.openmp_limit) {
+        // Never reapply a saved mask. A scheduler may have changed the allocation across exec.
+        const auto current = start(policy, request.effective, true, topology).inherited;
+        if (cpu_list(current) == saved.selected)
+            return {parse_cpu_list(saved.inherited), current, fast_core_reason, true};
+        if (policy == Policy::performance)
+            throw std::runtime_error("CPU allocation changed while starting Spark workers");
+        return {current, current, "CPU allocation changed; inherited placement retained", false};
+    }
+    return start(policy, request.effective, dry_run, topology, [&](const Decision& d) {
+        const auto state = std::to_string(getpid()) + " " + std::to_string(request.openmp_limit) +
+            " " + std::to_string(request.effective) + " " + cpu_list(d.inherited) + " " + cpu_list(d.selected);
+        if (::setenv(spark_restart, state.c_str(), 1) != 0)
+            throw std::system_error(errno, std::generic_category(), "cannot save Spark placement");
+        ::execv("/proc/self/exe", original);
+        const int error = errno;
+        ::unsetenv(spark_restart);
+        throw std::system_error(error, std::generic_category(), "cannot restart with Spark placement");
+    });
+}
+#endif
 
 #if defined(__linux__) && FINDHAP_TURIN_BINDING
 static constexpr char native_binding_restart[] = "TURBOHAP_INTERNAL_OPENMP_RESTART";
@@ -184,7 +235,13 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         findhap::macos::configure(policy == Policy::automatic);
+#if defined(__linux__) && defined(FINDHAP_NATIVE_GB10)
+        const auto saved_placement = take_spark_placement();
+        findhap::startup_thread_request = saved_placement.request.openmp_limit
+            ? saved_placement.request : findhap::resolve_thread_request(count, argv);
+#else
         findhap::startup_thread_request = findhap::resolve_thread_request(count, argv);
+#endif
         if (count == 1)
             findhap::startup_thread_request.effective = findhap::macos::default_threads(
                 findhap::startup_thread_request.openmp_limit, false);
@@ -198,7 +255,11 @@ int main(int argc, char* argv[]) {
 #endif
         const bool automatic_binding = restarted_binding || propose_binding;
         Topology topology;
+#if defined(__linux__) && defined(FINDHAP_NATIVE_GB10)
+        auto decision = start_spark_workers(policy, cpu_info, topology, saved_placement, original.data());
+#else
         auto decision = start(policy, request.effective, cpu_info, topology);
+#endif
 #if FINDHAP_PEDIGREE_PLACEMENT
         findhap::pedigree_placement::inherit_placement = policy == Policy::inherit;
         findhap::pedigree_placement::allow_default_placement = TURBOHAP_NEON_WORKLOAD_PROFILE &&

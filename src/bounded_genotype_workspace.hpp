@@ -11,6 +11,7 @@ class BoundedGenotypeWorkspace {
     std::vector<size_t> starts_, lengths_, strides_, offsets_;
     std::unique_ptr<low_memory_plus::BackingFile> file_;
     std::unique_ptr<ChromosomeWorkspace> dense_;
+    std::unique_ptr<GenotypeWorkspace> resident_;
     findhap::PhaseBuffer<uint8_t> input_;
     size_t input_capacity_ = 0, input_batch_ = 0, input_first_ = 0, input_count_ = 0;
     uint64_t read_bytes_ = 0, write_bytes_ = 0;
@@ -36,9 +37,9 @@ public:
                             size_t staging_budget = 64 * 1024 * 1024,
 #if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_WORKER_REUSE
                             size_t population_budget = 128 * 1024 * 1024,
-                            findhap::NativePhaseBufferBank<uint8_t>* worker_pools = nullptr)
+                            findhap::NativePhaseBufferBank<uint8_t>* worker_pools = nullptr, bool small_prior = false)
 #else
-                            size_t population_budget = 128 * 1024 * 1024)
+                            size_t population_budget = 128 * 1024 * 1024, bool small_prior = false)
 #endif
         : records_(records), loci_(loci), population_budget_(std::max(size_t(1), population_budget)),
           starts_(segments), lengths_(segments), strides_(segments), offsets_(segments + 1, 0) {
@@ -71,6 +72,11 @@ public:
                                                          segments, chromosomes, staging_budget);
             return;
         }
+        if (small_prior && records_ && offsets_.back() <= (size_t{256} << 20)) {
+            resident_ = std::make_unique<GenotypeWorkspace>(records, loci, starts, lengths, segments,
+                                                            nullptr, staging_budget);
+            return;
+        }
         input_batch_ = std::min(records_, std::max(size_t(1), staging_budget /
                                                   std::max(size_t(1), row_bytes)));
 #if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_RESERVE
@@ -79,10 +85,11 @@ public:
         file_ = std::make_unique<low_memory_plus::BackingFile>(offsets_.back());
     }
 
-    size_t input_batch_size() const { return dense_ ? dense_->input_batch_size() : input_batch_; }
+    size_t input_batch_size() const { return resident_ ? resident_->input_batch_size() : dense_ ? dense_->input_batch_size() : input_batch_; }
 
     void begin_input(size_t first, size_t count) {
         if (dense_) { dense_->begin_input(first, count); return; }
+        if (resident_) { resident_->begin_input(first, count); return; }
         if (first > records_ || count > records_ - first)
             throw std::out_of_range("working-genotype input batch exceeds record count");
         input_first_ = first;
@@ -105,6 +112,7 @@ public:
 
     void store_row(size_t record, const int8_t* row) {
         if (dense_) { dense_->store_row(record, row); return; }
+        if (resident_) { resident_->store_row(record, row); return; }
         size_t begin = 0;
         for (size_t s = 0; s < starts_.size(); ++s) {
             if (!lengths_[s]) continue;
@@ -116,6 +124,7 @@ public:
 
     void end_input() {
         if (dense_) { dense_->end_input(); return; }
+        if (resident_) { resident_->end_input(); return; }
         size_t begin = 0;
         for (size_t s = 0; s < strides_.size(); ++s) {
             const size_t bytes = input_count_ * strides_[s];
@@ -135,6 +144,7 @@ public:
     }
 
     void finish_input() {
+        if (resident_) { resident_->finish_input(); return; }
         if (dense_) dense_->finish_input();
 #if FINDHAP_LM_WRITEBACK_BATCH_BYTES > 0
         sync_input();
@@ -149,14 +159,14 @@ public:
     size_t population_workers(size_t requested) const {
         size_t workers = std::min(std::max(size_t(1), requested),
                                   std::max(size_t(1), strides_.size()));
-        if (dense_) return workers;
+        if (dense_ || resident_) return workers;
         const size_t stride = strides_.empty() ? 0 : *std::max_element(strides_.begin(), strides_.end());
         if (stride) workers = std::min(workers, std::max(size_t(1), population_budget_ / stride));
         return workers;
     }
 
     size_t population_buffer_bytes(size_t workers) const {
-        if (dense_ || strides_.empty()) return 0;
+        if (dense_ || resident_ || strides_.empty()) return 0;
         const size_t stride = *std::max_element(strides_.begin(), strides_.end());
         if (!stride) return 0;
         return std::min(low_memory_plus::product(records_, stride),
@@ -234,6 +244,7 @@ public:
 
         int8_t* segment(size_t record, int8_t* scratch) {
             if (workspace_.dense_) return workspace_.dense_->segment(record, segment_, scratch);
+            if (workspace_.resident_) return workspace_.resident_->segment(record, segment_, scratch);
             if (record >= workspace_.records_) throw std::out_of_range("invalid working-genotype record");
             if (!workspace_.lengths_[segment_]) return scratch;
             if (record < first_ || record - first_ >= count_) load(record);
@@ -244,6 +255,7 @@ public:
 
         void save_segment(size_t record, const int8_t* scratch) {
             if (workspace_.dense_) { workspace_.dense_->save_segment(record, segment_, scratch); return; }
+            if (workspace_.resident_) { workspace_.resident_->save_segment(record, segment_, scratch); return; }
             if (!workspace_.lengths_[segment_]) return;
             if (record < first_ || record - first_ >= count_)
                 throw std::out_of_range("working-genotype edit is outside its prepared block");
@@ -255,7 +267,7 @@ public:
         }
 
         void end_segment() {
-            if (!workspace_.dense_) {
+            if (!workspace_.dense_ && !workspace_.resident_) {
                 flush();
                 // Drop any read-ahead that was not consumed because later
                 // animals were skipped by this population pass.
@@ -292,7 +304,7 @@ public:
     }
 
     void finish_population() { if (dense_) dense_->finish_population(); }
-    void release_expanded_file() { file_.reset(); }
+    void release_expanded_file() { file_.reset(); resident_.reset(); }
     bool packed() const { return !dense_; }
     size_t bytes() const { return dense_ ? dense_->bytes() : offsets_.back(); }
     uint64_t read_bytes() const { return read_bytes_; }

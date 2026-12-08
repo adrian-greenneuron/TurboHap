@@ -1,0 +1,16 @@
+**
+!CMakeLists.txt
+!cmake/
+!cmake/**
+!src/
+!src/**
+!docs/
+!docs/**
+!examples/
+!examples/**
+!LICENSE
+!README.md
+!MACOS.md
+!CITATION.cff
+!CHANGELOG.md
+!SHA256SUMS

@@ -18,6 +18,8 @@
 #error Turin kernel target unavailable
 #elif defined(FINDHAP_PROBED_GENOA) && !TURBOHAP_NATIVE_GENOA
 #error Genoa kernel target unavailable
+#elif defined(FINDHAP_PROBED_MILAN) && !TURBOHAP_NATIVE_MILAN
+#error Milan kernel target unavailable
 #elif !defined(__AVX2__)
 #error AVX2 unavailable
 #endif

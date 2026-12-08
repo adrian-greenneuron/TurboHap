@@ -10,6 +10,30 @@ if(CMAKE_CROSSCOMPILING OR FINDHAP_PORTABLE_BUILD OR CMAKE_CXX_COMPILER_TARGET O
          NOT CMAKE_OSX_ARCHITECTURES STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR))
     set(turbohap_can_probe_host FALSE)
 endif()
+# Required driver arguments (for example CXX="g++ -march=...") are carried
+# into try_run even when CMAKE_CXX_FLAGS is cleared. Never execute that probe.
+if(CMAKE_CXX_COMPILER_ARG1)
+    set(turbohap_can_probe_host FALSE)
+endif()
+
+# Treat CPU feature switches as target choices too. The generic ABI width and
+# Darwin deployment target do not select optional instructions.
+function(turbohap_check_target_flags flags result)
+    separate_arguments(options NATIVE_COMMAND "${flags}")
+    set(target FALSE)
+    foreach(option IN LISTS options)
+        if(option MATCHES "^-(m(32|64)$|mmacosx-version-min=)")
+            continue()
+        endif()
+        if(option MATCHES "^(-m.+|-target-(cpu|feature)$|--?target($|=)|-Xarch_)")
+            set(target TRUE)
+            if(FINDHAP_PORTABLE_BUILD AND NOT option MATCHES "^(-mno-|--?target($|=))")
+                message(FATAL_ERROR "Portable builds require the toolchain ISA baseline; remove ${option} from the compiler arguments or configuration flags, or use a non-portable build.")
+            endif()
+        endif()
+    endforeach()
+    set(${result} ${target} PARENT_SCOPE)
+endfunction()
 if(turbohap_can_probe_host)
     # Baseline executable: do not run the caller's optional target ISA on the build host.
     function(turbohap_probe_host)

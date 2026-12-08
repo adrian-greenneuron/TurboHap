@@ -115,7 +115,7 @@ run in both strict and warn modes and reports the two line numbers in
 
 Optional `hap.listpriors`, `hap.foundpriors` and `hap.Xseg` contain compatible
 prior haplotype results. Keep these files together when reusing a reference or
-imputing additional animals. Their formats and interpretation are unchanged.
+imputing additional animals. In a fresh update directory, copy the reference run’s `hap.list` to `hap.listpriors`, `hap.found` to `hap.foundpriors` and `hap.Xseg` under its original name. Keep the original reference intact because an update rewrites its working copy of `hap.Xseg`. [Worked update and input preparation](turbohap_prior_benchmarks_061226.md#recreate-the-inputs)
 
 ## Options
 
@@ -152,21 +152,9 @@ repeat counts such as `4*1`, and real exponents such as `4D-3`.
 The supplied example keeps `maxhap=50000`. Both modes honour the value in
 your `findhap.options`; the limit applies to each segment independently.
 
-If 50,000 is insufficient, `maxhap=65535` is an intermediate option that
-provides approximately **31.1% more haplotype capacity** while retaining
-16-bit internal haplotype IDs. A setting of 65,536 or higher selects 32-bit
-IDs, based on the requested capacity even if fewer haplotypes are ultimately
-found. The identifiers and output formats remain unchanged.
+Both modes use two-byte assignment and progeny IDs through `maxhap=65535`, about 31.1% more capacity than 50,000. From 65,536 through 16,777,215, Standard uses four bytes per ID and LM uses three. Above 16,777,215 both use four. The requested capacity determines this choice for runs with or without priors. Output formats stay the same.
 
-Supported native builds avoid eagerly committing all unused
-frequency/order metadata to physical RAM. This weakens the relationship between
-maxhap and peak resident memory; it does not remove every capacity-dependent
-allocation. Other buffers and the genotype data still need memory. Crossing the
-65,535 boundary doubles the affected per-animal ID storage, not all process
-memory. The separate accelerated LM lookup widens its candidate positions based
-on live indexed entries, within its memory budget. Neither extra headroom nor a
-larger maxhap is a promise of faster inference. Set adequate capacity and use
-the modern completion summary to inform later runs with comparable inputs.
+Supported native builds avoid eagerly committing unused frequency and order metadata to RAM. The separate population-matching index in 64-bit LM builds grows with the live candidates in each segment and widens its positions above 65,535. Raising `maxhap` permits a larger index without reserving the worst case up front. Use the modern completion summary to choose adequate capacity for comparable runs.
 
 ## Output files
 
@@ -195,7 +183,7 @@ TurboHap prioritises speed with resident genotype storage and indexed haplotype
 search. TurboHap LM reduces resident storage using chromosome processing,
 packed data, bounded working buffers and temporary disk files. It retains the
 same output decisions and bytes, at the cost of more I/O and some additional
-computation. See the [measured trade-offs](turbohap_benchmarks_011226.md).
+computation. See the [measured trade-offs](turbohap_benchmarks_051226.md).
 
 Peak memory depends on pedigree size, marker counts, chromosome lengths,
 haplotype diversity, options and threads. TurboHap LM also uses temporary disk
