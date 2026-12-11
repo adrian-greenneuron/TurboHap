@@ -26,7 +26,14 @@ Here’s what that choice looked like on a simulated dairy cattle dataset with *
 You can try either mode with the [bundled FindHap example](examples/README.md)
 before running your own data.
 
-## What changed in v1.9.0, v1.8.0, v1.7.0 and v1.6.0
+## What changed in v1.9.1, v1.9.0, v1.8.0, v1.7.0 and v1.6.0
+
+### v1.9.1 · Linux executables and native builds
+
+- **Self-contained Linux downloads.** Choose x86-64 or Arm64. The executable selects an engine at startup and runs Standard and LM without installing a compiler or OpenMP runtime.
+- **Native processor selection.** The source build checks the processor features available to TurboHap and the targets supported by the compiler. Compile on the target machine for the highest performance.
+
+The benchmark tables and figures below report the published v1.9.0 measurements. [v1.9.1 release notes](docs/turbohap_release_notes_111226.md)
 
 ### v1.9.0 · Faster pedigree matching and lower memory use in LM
 
@@ -120,7 +127,7 @@ hardware and competing load. Timed runs used the optional modern console mode.
 
 ## Install and run
 
-Download the source ZIP from the v1.9.0 release’s **Assets**. Extract it and open the folder containing `CMakeLists.txt`. The source package includes the small example used to check your installation.
+On Linux, you can download a [self-contained executable](docs/INSTALL.md#self-contained-linux-executable). For a native build, download the source ZIP from the v1.9.1 release’s **Assets**. Extract it and open the folder containing `CMakeLists.txt`. The source package includes the small example used to check your installation.
 
 **For production, use a native Release build.** Build on the same CPU type that will run your analyses. On a mixed HPC cluster, build once per compute-node CPU type and run each build on matching nodes. If you need one executable across different CPU models of the same architecture, use a [portable build](docs/INSTALL.md#processor-support). It can take longer and use more memory.
 

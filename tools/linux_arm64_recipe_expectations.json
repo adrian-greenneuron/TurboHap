@@ -1,0 +1,78 @@
+{
+  "profiles": {
+    "baseline": {
+      "target_flags": ["-march=armv8-a"],
+      "workload": "axion-orin",
+      "definitions": ["FINDHAP_GENERIC_ARM_NEON=1"]
+    },
+    "lse": {
+      "target_flags": ["-march=armv8-a+lse"],
+      "workload": "axion-orin",
+      "definitions": ["FINDHAP_GENERIC_ARM_NEON=1"]
+    },
+    "sve2": {
+      "target_flags": ["-march=armv8-a+sve2+nolse"],
+      "workload": "axion-orin",
+      "definitions": ["FINDHAP_GENERIC_ARM_NEON=1"]
+    },
+    "sve2_lse": {
+      "target_flags": ["-march=armv8-a+lse+sve2"],
+      "workload": "axion-orin",
+      "definitions": ["FINDHAP_GENERIC_ARM_NEON=1"]
+    },
+    "gb10": {
+      "target_flags": ["-march=armv8-a+lse+sve2", "-mtune=generic"],
+      "workload": "spark",
+      "definitions": ["FINDHAP_NATIVE_GB10=1"]
+    },
+    "axion": {
+      "target_flags": ["-march=armv8-a+lse+sve2", "-mtune=neoverse-v2"],
+      "workload": "axion-orin",
+      "definitions": ["FINDHAP_NATIVE_NEOVERSE_V2=1"]
+    },
+    "axion_n3": {
+      "target_flags": ["-march=armv8-a+lse+sve2", "-mtune=neoverse-n3"],
+      "workload": "axion-orin",
+      "definitions": ["FINDHAP_NATIVE_NEOVERSE_N3=1"]
+    },
+    "orin": {
+      "target_flags": ["-march=armv8-a+lse", "-mtune=cortex-a78ae"],
+      "workload": "axion-orin",
+      "definitions": ["FINDHAP_NATIVE_TEGRA234=1"]
+    }
+  },
+  "workloads": {
+    "baseline": [],
+    "spark": ["FINDHAP_WORKLOAD_OPTIMISATIONS=1"],
+    "axion-orin": [
+      "FINDHAP_ASYNC_DENSE_OUTPUT=1",
+      "FINDHAP_AXION_STD_SNAPSHOT=1",
+      "FINDHAP_AXION_STD_SUGGESTIONS=1",
+      "FINDHAP_GROUP_HAPFOUND=1",
+      "FINDHAP_LIBRARY_ACTIVE_BOUND=1",
+      "FINDHAP_LIBRARY_METADATA=1",
+      "FINDHAP_LM_WRITEBACK_BATCH_BYTES=134217728",
+      "FINDHAP_NHAP_STRIDE=16",
+      "FINDHAP_ORDERED_SCAN_ORDER=2",
+      "FINDHAP_OVERLAP_CROSSOVERS=1",
+      "FINDHAP_PACKED_INHERITANCE=1",
+      "FINDHAP_PARALLEL_ASSIGNMENT_COUNTS=1",
+      "FINDHAP_PARALLEL_ASSIGNMENT_OUTPUT=1",
+      "FINDHAP_PEDIGREE_EARLY_REJECT=1",
+      "FINDHAP_PEDIGREE_MASK_BACKEND=4",
+      "FINDHAP_PEDIGREE_NEON_NEAR=1",
+      "FINDHAP_PEDIGREE_REMATCH=2",
+      "FINDHAP_PEDIGREE_VECTOR_BASE=1",
+      "FINDHAP_POP_COMPRESS_SIGNATURE=1",
+      "FINDHAP_POP_FUSED_VALIDITY=1",
+      "FINDHAP_POP_VECTOR_SEGMENT=1",
+      "FINDHAP_PROGENY_SEGMENT_OWNED=1"
+    ]
+  },
+  "engines": {
+    "findhap_standard": ["FINDHAP_HIGH_MEMORY=1"],
+    "findhap_low_memory": ["FINDHAP_LOW_MEMORY=1", "FINDHAP_LOW_MEMORY_PLUS=1"],
+    "findhap_dynamic_standard": ["FINDHAP_HIGH_MEMORY=1", "FINDHAP_ROW_SCHEDULE=dynamic,4"],
+    "findhap_dynamic_low_memory": ["FINDHAP_LOW_MEMORY=1", "FINDHAP_LOW_MEMORY_PLUS=1", "FINDHAP_ROW_SCHEDULE=dynamic,4"]
+  }
+}

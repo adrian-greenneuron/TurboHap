@@ -1,6 +1,6 @@
 # Host discovery is confined to configuration. Cross and portable builds use the target toolchain.
 option(FINDHAP_PORTABLE_BUILD "Build for the toolchain baseline, without native CPU specialisation" OFF)
-option(FINDHAP_TRY_CPU_PROFILE "Qualify a recognised native CPU with another compiler" OFF)
+option(FINDHAP_TRY_CPU_PROFILE "Require a linked native CPU or instruction-set profile" OFF)
 set(turbohap_host_model unknown)
 set(turbohap_host_identity "not probed")
 set(turbohap_host_features unknown)
@@ -96,10 +96,31 @@ function(turbohap_check_recipe flags source result)
         list(APPEND CMAKE_REQUIRED_DEFINITIONS "-D${def}")
     endforeach()
     get_directory_property(CMAKE_REQUIRED_LINK_OPTIONS LINK_OPTIONS)
+    list(APPEND CMAKE_REQUIRED_LINK_OPTIONS ${ARGN})
     set(CMAKE_REQUIRED_QUIET TRUE)
     unset(turbohap_recipe_ok CACHE)
     check_cxx_source_compiles("${source}" turbohap_recipe_ok)
     set(${result} "${turbohap_recipe_ok}" PARENT_SCOPE)
     unset(turbohap_recipe_ok CACHE)
     cmake_pop_check_state()
+endfunction()
+
+function(turbohap_check_x86_rematch flags result)
+    file(READ "${PROJECT_SOURCE_DIR}/cmake/X86KernelProbe.cpp" probe)
+    turbohap_check_recipe("${flags}"
+        "#define FINDHAP_PROBED_X86_REMATCH 1\n${probe}" rematch_ok ${ARGN})
+    set(${result} "${rematch_ok}" PARENT_SCOPE)
+endfunction()
+
+function(turbohap_check_x86_haplist_mmap flags result)
+    turbohap_check_recipe("${flags}" [=[
+        #define FINDHAP_PROBED_X86_HAPLIST_MMAP 1
+        #include "haplotype_initialization.hpp"
+        int main(int argc, char**) {
+            findhap_haplotype_init::MappedLibrary library;
+            library.allocate(static_cast<size_t>(argc));
+            return library[0];
+        }
+    ]=] mmap_ok ${ARGN})
+    set(${result} "${mmap_ok}" PARENT_SCOPE)
 endfunction()

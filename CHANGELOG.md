@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.9.1
+
+- **Self-contained Linux downloads.** Choose x86-64 or Arm64. The executable selects an engine at startup and runs Standard and LM without installing a compiler or OpenMP runtime.
+- **Native processor selection.** The source build checks the processor features available to TurboHap and the targets supported by the compiler. Compile on the target machine for the highest performance.
+
+[v1.9.1 release notes](docs/turbohap_release_notes_111226.md)
+
+
 ## 1.9.0 — 8 December 2026
 
 - Faster updates using a previous haplotype reference in both modes. [Prior benchmarks and input preparation](docs/turbohap_prior_benchmarks_061226.md)

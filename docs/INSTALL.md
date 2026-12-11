@@ -1,8 +1,24 @@
 # Installing TurboHap
 
+## Self-contained Linux executable
+
+Download the archive for the architecture reported by `uname -m` and its SHA-256 file from the release assets. Choose `linux-arm64` for `aarch64` and `linux-x86_64` for `x86_64`. Both packages contain Standard and LM, examples and documentation. From your downloads directory, run the following commands, substituting your architecture in the archive name.
+
+```sh
+sha256sum -c TurboHap-v1.9.1-linux-arm64.tar.gz.sha256
+tar -xzf TurboHap-v1.9.1-linux-arm64.tar.gz
+cd TurboHap-v1.9.1-linux-arm64
+sha256sum -c SHA256SUMS
+./bin/findhap --runtime-info
+python3 examples/check_installation.py --binary "$PWD/bin/findhap"
+```
+
+Use the absolute path to `bin/findhap` in your normal run directory. The launcher needs Linux permission to execute its selected engine from a memory-backed file. On a cluster that restricts this operation, use a native source build. Python is needed for the installation check.
+
+
 The build installs three programs. `findhap` runs Standard or low-memory (LM) inference, `turbohap-validate-inputs` audits your input files, and `turbohap-build-info` identifies the compiler and processor settings in your executable. All three run on the CPU. They require neither Python nor a Fortran compiler for routine use.
 
-Download the v1.9.0 source ZIP from the release’s **Assets**, extract it and open the folder containing `CMakeLists.txt`. Keep the `cmake/`, `src/`, `tools/` and `examples/` directories together. Use a fresh build directory when upgrading or changing CPUs, compilers or OpenMP runtimes. Native builds target the machine on which you compile them.
+Download the v1.9.1 source ZIP from the release’s **Assets**, extract it and open the folder containing `CMakeLists.txt`. Keep the `cmake/`, `src/`, `tools/` and `examples/` directories together. Use a fresh build directory when upgrading or changing CPUs, compilers or OpenMP runtimes. Native builds target the machine on which you compile them.
 
 ## Linux
 
@@ -113,36 +129,36 @@ To choose a newer major explicitly, use its driver in a fresh build directory. A
 
 ### Docker and Apptainer
 
-**Native Docker image for production.** From the extracted v1.9.0 release, build with Clang 22 on a Docker builder with the same CPU type as your production nodes. Use a separate image tag and SIF filename for each CPU type if you build for several. Rebuild without the cache when changing CPUs.
+**Native Docker image for production.** From the extracted v1.9.1 release, build with Clang 22 on a Docker builder with the same CPU type as your production nodes. Use a separate image tag and SIF filename for each CPU type if you build for several. Rebuild without the cache when changing CPUs.
 
 ```sh
-docker build --no-cache --build-arg TURBOHAP_CPU=native -t turbohap:1.9.0-native .
-docker run --rm turbohap:1.9.0-native turbohap-build-info --build-info
-docker run --rm turbohap:1.9.0-native python3 /usr/local/share/doc/turbohap/examples/check_installation.py --binary /usr/local/bin/findhap
+docker build --no-cache --build-arg TURBOHAP_CPU=native -t turbohap:1.9.1-native .
+docker run --rm turbohap:1.9.1-native turbohap-build-info --build-info
+docker run --rm turbohap:1.9.1-native python3 /usr/local/share/doc/turbohap/examples/check_installation.py --binary /usr/local/bin/findhap
 ```
 
 To run an analysis, start in a writable directory containing your inputs. This command runs LM with eight threads and writes output files under your own user ID. Omit `--low-memory` for Standard.
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" turbohap:1.9.0-native findhap 8 --low-memory
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" turbohap:1.9.1-native findhap 8 --low-memory
 ```
 
 **Native Apptainer image for production.** Save the native Docker image. On the cluster, convert the tar file to SIF once. Conversion preserves the CPU target chosen during the Docker build.
 
 ```sh
-docker save -o turbohap-1.9.0-native.tar turbohap:1.9.0-native
+docker save -o turbohap-1.9.1-native.tar turbohap:1.9.1-native
 ```
 
 Copy the tar file to the cluster and run this command in the directory containing it.
 
 ```sh
-apptainer build turbohap-1.9.0-native.sif "docker-archive:$PWD/turbohap-1.9.0-native.tar"
+apptainer build turbohap-1.9.1-native.sif "docker-archive:$PWD/turbohap-1.9.1-native.tar"
 ```
 
 Request a compute node with the matching CPU type and set `image` to the absolute SIF path. Run the following commands from the directory containing your inputs. For LM, place that directory on node-local SSD scratch with space for the workspace and outputs, then copy your results back to persistent storage.
 
 ```sh
-image=/absolute/path/to/turbohap-1.9.0-native.sif
+image=/absolute/path/to/turbohap-1.9.1-native.sif
 apptainer exec "$image" turbohap-build-info --build-info
 apptainer exec --bind "$PWD:/work" --pwd /work "$image" findhap 8 --low-memory
 ```
@@ -150,17 +166,17 @@ apptainer exec --bind "$PWD:/work" --pwd /work "$image" findhap 8 --low-memory
 **Portable image for mixed clusters.** Use this option when one image must run on different CPU models within Linux x86-64 or within Linux Arm64. Build a separate image for each architecture. The Dockerfile defaults to portable. A portable build can take longer and use more memory than a native build.
 
 ```sh
-docker build -t turbohap:1.9.0-portable .
-docker run --rm turbohap:1.9.0-portable turbohap-build-info --build-info
-docker run --rm turbohap:1.9.0-portable python3 /usr/local/share/doc/turbohap/examples/check_installation.py --binary /usr/local/bin/findhap
-docker save -o turbohap-1.9.0-portable.tar turbohap:1.9.0-portable
+docker build -t turbohap:1.9.1-portable .
+docker run --rm turbohap:1.9.1-portable turbohap-build-info --build-info
+docker run --rm turbohap:1.9.1-portable python3 /usr/local/share/doc/turbohap/examples/check_installation.py --binary /usr/local/bin/findhap
+docker save -o turbohap-1.9.1-portable.tar turbohap:1.9.1-portable
 ```
 
 For Apptainer, copy the portable tar file to the cluster, convert it there, and use the resulting SIF for jobs across those CPU models.
 
 ```sh
-apptainer build turbohap-1.9.0-portable.sif "docker-archive:$PWD/turbohap-1.9.0-portable.tar"
-image=/absolute/path/to/turbohap-1.9.0-portable.sif
+apptainer build turbohap-1.9.1-portable.sif "docker-archive:$PWD/turbohap-1.9.1-portable.tar"
+image=/absolute/path/to/turbohap-1.9.1-portable.sif
 apptainer exec --bind "$PWD:/work" --pwd /work "$image" findhap 8 --low-memory
 ```
 

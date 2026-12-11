@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 include(cmake/LinuxCompiler.cmake)
-project(TurboHap VERSION 1.9.0 LANGUAGES CXX)
+if(CMAKE_PROJECT_NAME STREQUAL "TurboHap")
+    set(turbohap_previous_project_version "${CMAKE_PROJECT_VERSION}")
+endif()
+project(TurboHap VERSION 1.9.1 LANGUAGES CXX)
 turbohap_report_linux_compiler()
+turbohap_apply_linux_linker()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
     # In GCC 8, the C++17 filesystem implementation is a separate archive.
     link_libraries(stdc++fs)
@@ -14,6 +18,28 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(cmake/CpuDetection.cmake)
+option(FINDHAP_X86_STATIC_BUNDLE "Build self-contained x86 payloads or assemble them into one executable" OFF)
+set(FINDHAP_X86_BUILD_PAYLOAD "" CACHE STRING "Build one self-contained Linux x86 engine")
+set_property(CACHE FINDHAP_X86_BUILD_PAYLOAD PROPERTY STRINGS "" emerald milan cascade ice genoa sapphire granite turin v3 v4 avx2 baseline)
+set(FINDHAP_X86_EMBED_PAYLOADS "" CACHE STRING "Semicolon-separated list of self-contained Linux x86 engines")
+set(turbohap_x86_build_payload "${FINDHAP_X86_BUILD_PAYLOAD}")
+set(turbohap_x86_embed_payloads "${FINDHAP_X86_EMBED_PAYLOADS}")
+if(FINDHAP_X86_STATIC_BUNDLE AND NOT (turbohap_x86_build_payload OR turbohap_x86_embed_payloads))
+    message(FATAL_ERROR "Select FINDHAP_X86_BUILD_PAYLOAD or FINDHAP_X86_EMBED_PAYLOADS when building the static x86 bundle")
+endif()
+if(turbohap_x86_build_payload OR turbohap_x86_embed_payloads)
+    if(NOT FINDHAP_X86_STATIC_BUNDLE)
+        message(FATAL_ERROR "Enable FINDHAP_X86_STATIC_BUNDLE to build self-contained engines")
+    endif()
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"
+            OR NOT FINDHAP_PORTABLE_BUILD OR CMAKE_CONFIGURATION_TYPES OR NOT CMAKE_BUILD_TYPE STREQUAL "Release"
+            OR NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+        message(FATAL_ERROR "The self-contained executable requires a portable Linux x86-64 Release build with GCC or Clang")
+    endif()
+    if(turbohap_x86_build_payload AND turbohap_x86_embed_payloads)
+        message(FATAL_ERROR "Build the x86 engine and the baseline executable in separate directories")
+    endif()
+endif()
 set(turbohap_native_request ${turbohap_can_probe_host})
 set(turbohap_explicit_flags FALSE)
 if(DEFINED FINDHAP_RELEASE_FLAGS AND NOT FINDHAP_RELEASE_FLAGS STREQUAL FINDHAP_LAST_AUTO_FLAGS)
@@ -161,8 +187,8 @@ if(FINDHAP_MMAP_PHASE_BUFFERS)
     add_compile_definitions(FINDHAP_MMAP_PHASE_BUFFERS=1)
 endif()
 if(FINDHAP_MAC_MEMORY_DEFAULTS)
-    # One directory-level marker reaches the launcher and all four engines.
-    # Individual feature overrides win.
+    # One directory-level marker reaches all four engines, launcher, native
+    # tests and exported Python fixtures. Individual feature overrides win.
     add_compile_definitions(FINDHAP_MAC_MEMORY_DEFAULTS=1)
     message(STATUS "TurboHap: native Apple Silicon memory defaults")
 endif()
@@ -182,7 +208,8 @@ endif()
 include(cmake/NativeProfile.cmake)
 get_directory_property(turbohap_native_definitions COMPILE_DEFINITIONS)
 # Google Axion and Jetson Orin share matching, storage and output settings.
-if("FINDHAP_NATIVE_NEOVERSE_V2=1" IN_LIST turbohap_native_definitions OR
+if("FINDHAP_GENERIC_ARM_NEON=1" IN_LIST turbohap_native_definitions OR
+        "FINDHAP_NATIVE_NEOVERSE_V2=1" IN_LIST turbohap_native_definitions OR
         "FINDHAP_NATIVE_NEOVERSE_N3=1" IN_LIST turbohap_native_definitions OR
         "FINDHAP_NATIVE_TEGRA234=1" IN_LIST turbohap_native_definitions)
     add_compile_definitions(
@@ -228,6 +255,12 @@ foreach(def IN LISTS turbohap_profile_definitions)
 endforeach()
 set(FINDHAP_INDEX_MIN_LENGTH 16 CACHE STRING "Minimum exact-index segment length")
 add_compile_definitions(FINDHAP_INDEX_MIN_LENGTH=${FINDHAP_INDEX_MIN_LENGTH})
+if(turbohap_x86_build_payload OR turbohap_x86_embed_payloads)
+    # Do not inherit an x86 distribution compiler's implicit ISA floor.
+    # The private payload target appends its explicit higher tier.
+    add_compile_options(-march=x86-64)
+    add_link_options(-march=x86-64)
+endif()
 
 add_library(findhap-standard-engine OBJECT ${FINDHAP_ENGINE_SOURCE})
 target_compile_definitions(findhap-standard-engine PRIVATE
@@ -255,24 +288,48 @@ target_compile_definitions(findhap-dynamic-low-memory-engine PRIVATE
 target_link_libraries(findhap-dynamic-low-memory-engine PRIVATE OpenMP::OpenMP_CXX)
 
 
-# Retain the original executable name for existing workflows.
-add_executable(findhap src/launcher.cpp
+set(turbohap_engine_objects
     $<TARGET_OBJECTS:findhap-standard-engine>
     $<TARGET_OBJECTS:findhap-low-memory-engine>
     $<TARGET_OBJECTS:findhap-dynamic-standard-engine>
     $<TARGET_OBJECTS:findhap-dynamic-low-memory-engine>)
-target_link_libraries(findhap PRIVATE OpenMP::OpenMP_CXX)
-set(TURBOHAP_VERSION_LABEL "${PROJECT_VERSION}" CACHE STRING "Version label displayed by turbohap-build-info")
-execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    OUTPUT_VARIABLE TURBOHAP_SOURCE_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-if(NOT TURBOHAP_SOURCE_COMMIT)
-    set(TURBOHAP_SOURCE_COMMIT "archive")
+if(turbohap_x86_build_payload)
+    include(cmake/RuntimeX86.cmake)
+    return()
 endif()
-execute_process(COMMAND git status --porcelain --untracked-files=normal -- . WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    OUTPUT_VARIABLE turbohap_git_status ERROR_QUIET)
+# Retain the original executable name for existing workflows.
+if(FINDHAP_X86_STATIC_BUNDLE AND turbohap_x86_embed_payloads)
+    add_executable(findhap tools/linux_x86_bundle_launcher.cpp)
+else()
+    add_executable(findhap src/launcher.cpp ${turbohap_engine_objects})
+endif()
+if(turbohap_x86_embed_payloads)
+    include(cmake/RuntimeX86.cmake)
+endif()
+target_link_libraries(findhap PRIVATE OpenMP::OpenMP_CXX)
+if(turbohap_previous_project_version AND NOT turbohap_previous_project_version STREQUAL PROJECT_VERSION
+        AND (TURBOHAP_VERSION_LABEL STREQUAL "${turbohap_previous_project_version}-dev"
+             OR TURBOHAP_VERSION_LABEL STREQUAL turbohap_previous_project_version))
+    unset(TURBOHAP_VERSION_LABEL CACHE)
+endif()
+set(TURBOHAP_VERSION_LABEL "${PROJECT_VERSION}" CACHE STRING "Version label displayed by turbohap-build-info")
+set(TURBOHAP_SOURCE_COMMIT "archive")
 set(TURBOHAP_SOURCE_DIRTY false)
-if(turbohap_git_status)
-    set(TURBOHAP_SOURCE_DIRTY true)
+# A source distribution can sit inside an unrelated checkout. Only query Git
+# metadata when the TurboHap source directory is the root of its own worktree.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(COMMAND git rev-parse --verify HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE turbohap_git_commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(turbohap_git_commit)
+        set(TURBOHAP_SOURCE_COMMIT "${turbohap_git_commit}")
+        execute_process(COMMAND git status --porcelain --untracked-files=normal -- .
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE turbohap_git_status ERROR_QUIET)
+        if(turbohap_git_status)
+            set(TURBOHAP_SOURCE_DIRTY true)
+        endif()
+    endif()
 endif()
 file(GLOB_RECURSE turbohap_identity_files CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/*" "${CMAKE_SOURCE_DIR}/cmake/*")
@@ -306,6 +363,10 @@ foreach(config IN LISTS turbohap_configurations)
         set(config_native true)
     endif()
     if(key STREQUAL "RELEASE")
+        if(turbohap_can_probe_host AND turbohap_native_request AND NOT turbohap_explicit_flags AND NOT turbohap_explicit_target
+                AND (turbohap_auto_x86_v3 OR turbohap_auto_x86_avx2 OR turbohap_auto_x86_baseline OR turbohap_generic_arm_target))
+            set(config_native true)
+        endif()
         set(profile_for_config "${turbohap_profile_reason}")
         set(recipe_for_config "${turbohap_recipe_reason}")
     else()
@@ -324,13 +385,16 @@ foreach(identity_field turbohap_host_identity turbohap_host_features TURBOHAP_VE
     string(REPLACE "\"" "\\\"" ${identity_field} "${${identity_field}}")
 endforeach()
 configure_file(cmake/BuildIdentity.hpp.in generated/TurboHapBuildIdentity.hpp @ONLY)
-add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/generated/TurboHapExecutableIdentity.hpp"
-    COMMAND ${CMAKE_COMMAND} -DFINDHAP_BINARY=$<TARGET_FILE:findhap>
-        -DOUTPUT=${CMAKE_BINARY_DIR}/generated/TurboHapExecutableIdentity.hpp
-        -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableIdentity.cmake
-    DEPENDS findhap ${CMAKE_SOURCE_DIR}/cmake/ExecutableIdentity.cmake)
-add_executable(turbohap-build-info src/build_info_main.cpp
-    "${CMAKE_BINARY_DIR}/generated/TurboHapExecutableIdentity.hpp")
+# The identity is per configuration and is refreshed even when a generated
+# header was deleted. ExecutableIdentity rewrites the file only if it changed.
+add_custom_target(turbohap-executable-identity
+    COMMAND ${CMAKE_COMMAND} "-DFINDHAP_BINARY=$<TARGET_FILE:findhap>"
+        "-DOUTPUT=${CMAKE_BINARY_DIR}/generated/$<CONFIG>/TurboHapExecutableIdentity.hpp"
+        -P "${CMAKE_SOURCE_DIR}/cmake/ExecutableIdentity.cmake"
+    DEPENDS findhap "${CMAKE_SOURCE_DIR}/cmake/ExecutableIdentity.cmake"
+    VERBATIM)
+add_executable(turbohap-build-info src/build_info_main.cpp)
+add_dependencies(turbohap-build-info turbohap-executable-identity)
 foreach(engine standard low-memory dynamic-standard dynamic-low-memory)
     string(REPLACE "-" "_" symbol "${engine}")
     add_library(policy-${engine} OBJECT src/report_kernel_policy.cpp)
@@ -340,16 +404,39 @@ foreach(engine standard low-memory dynamic-standard dynamic-low-memory)
     target_sources(turbohap-build-info PRIVATE $<TARGET_OBJECTS:policy-${engine}>)
 endforeach()
 target_include_directories(turbohap-build-info PRIVATE "${CMAKE_BINARY_DIR}/generated" "${CMAKE_BINARY_DIR}/generated/$<CONFIG>")
-target_link_libraries(turbohap-build-info PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(turbohap-build-info PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # Native Apple Silicon memory builds use the selected single partition;
     # every other default retains the original source-unit layout.
     target_link_options(findhap PRIVATE "-flto-partition=${FINDHAP_GNU_LTO_PARTITION}")
 endif()
-install(TARGETS findhap turbohap-build-info RUNTIME DESTINATION bin)
 add_executable(turbohap-validate-inputs src/validate_inputs_main.cpp)
 target_link_libraries(turbohap-validate-inputs PRIVATE OpenMP::OpenMP_CXX)
-install(TARGETS turbohap-validate-inputs RUNTIME DESTINATION bin)
+# CMake normally drops the build RPATH on installation. Carry only the
+# OpenMP dependency from an external prefix while respecting RPATH overrides.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
+        AND NOT DEFINED CMAKE_INSTALL_RPATH AND NOT DEFINED CMAKE_INSTALL_RPATH_USE_LINK_PATH)
+    set(turbohap_openmp_runpaths "")
+    foreach(runtime IN LISTS OpenMP_CXX_LIBRARIES)
+        if(NOT IS_ABSOLUTE "${runtime}" OR NOT runtime MATCHES "/lib(omp|gomp|iomp5)[.]so($|[.])")
+            continue()
+        endif()
+        get_filename_component(directory "${runtime}" DIRECTORY)
+        get_filename_component(real_directory "${directory}" REALPATH)
+        if(real_directory STREQUAL "/usr/lib" OR real_directory STREQUAL "/usr/lib64"
+                OR real_directory STREQUAL "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+            continue()
+        endif()
+        file(RELATIVE_PATH relative_to_build "${CMAKE_BINARY_DIR}" "${real_directory}")
+        if(relative_to_build MATCHES "^[.][.](/|$)")
+            list(APPEND turbohap_openmp_runpaths "${directory}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES turbohap_openmp_runpaths)
+    set_property(TARGET findhap turbohap-build-info turbohap-validate-inputs
+        APPEND PROPERTY INSTALL_RPATH ${turbohap_openmp_runpaths})
+endif()
+install(TARGETS findhap turbohap-build-info turbohap-validate-inputs RUNTIME DESTINATION bin)
 install(FILES LICENSE README.md MACOS.md CITATION.cff CHANGELOG.md SHA256SUMS
     DESTINATION share/doc/turbohap)
 install(DIRECTORY docs examples DESTINATION share/doc/turbohap PATTERN "__pycache__" EXCLUDE)

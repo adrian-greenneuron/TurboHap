@@ -1,0 +1,11 @@
+.section .rodata.turbohap_embedded_@profile@,"a",@progbits
+.balign 4096
+.globl turbohap_@profile@_begin
+.hidden turbohap_@profile@_begin
+turbohap_@profile@_begin:
+.incbin "@payload@"
+.globl turbohap_@profile@_end
+.hidden turbohap_@profile@_end
+turbohap_@profile@_end:
+.balign 4096
+.section .note.GNU-stack,"",@progbits

@@ -36,7 +36,7 @@ inline std::string quoted(const char* value) {
     }
     return result + '"';
 }
-inline void information(std::ostream& out, const char* executable_sha256) {
+inline void information(std::ostream& out, const char* executable_sha256, const char* loaded_openmp) {
 #if defined(__aarch64__) || defined(__arm64__)
     const char* architecture = "arm64";
 #elif defined(__x86_64__)
@@ -56,6 +56,15 @@ inline void information(std::ostream& out, const char* executable_sha256) {
     std::string compiled;
 #ifdef __ARM_NEON
     compiled += " neon";
+#endif
+#ifdef __ARM_FEATURE_ATOMICS
+    compiled += " lse";
+#endif
+#ifdef __ARM_FEATURE_SVE
+    compiled += " sve";
+#endif
+#ifdef __ARM_FEATURE_SVE2
+    compiled += " sve2";
 #endif
 #ifdef __AVX2__
     compiled += " avx2";
@@ -82,6 +91,7 @@ inline void information(std::ostream& out, const char* executable_sha256) {
         << ",\"executable_sha256_scope\":\"build-tree findhap (before installation or stripping)\""
         << ",\"compiler\":" << quoted(compiler)
         << ",\"openmp_libraries\":" << quoted(openmp_libraries)
+        << ",\"build_info_loaded_openmp\":" << quoted(loaded_openmp)
         << ",\"compile_flags\":" << quoted(flags)
         << ",\"compile_definitions\":" << quoted(features)
         << ",\"source_is_dirty\":" << (source_is_dirty ? "true" : "false")

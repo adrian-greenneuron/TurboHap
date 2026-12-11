@@ -3,12 +3,12 @@
 #include <string>
 #include "CpuIdentity.hpp"
 #if defined(__linux__) && defined(__x86_64__)
-#include <cpuid.h>
+#include "LinuxX86Features.hpp"
 #elif defined(__linux__) && defined(__aarch64__)
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
-#include <fstream>
-#include <set>
+#include "LinuxArmIdentity.hpp"
+#include "LinuxArmFeatures.hpp"
 #elif defined(__APPLE__) && defined(__aarch64__)
 #include <sys/sysctl.h>
 #endif
@@ -16,47 +16,18 @@
 int main() {
     std::string model = "unknown", identity = "unknown", features;
 #if defined(__linux__) && defined(__x86_64__)
-    unsigned a, b, c, d;
-    char vendor[13] = {};
-    if (!__get_cpuid(0, &a, &b, &c, &d)) return 1;
-    std::memcpy(vendor, &b, 4); std::memcpy(vendor + 4, &d, 4); std::memcpy(vendor + 8, &c, 4);
-    if (!__get_cpuid(1, &a, &b, &c, &d)) return 1;
-    model = turbohap_probe::x86_model(vendor, a, identity);
-    // CPUID alone cannot establish OS support for YMM, opmask and ZMM state.
-    unsigned state = 0;
-    if ((c & bit_OSXSAVE) && (c & bit_AVX)) {
-        unsigned high;
-        __asm__("xgetbv" : "=a"(state), "=d"(high) : "c"(0));
-    }
-    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
-        features = turbohap_probe::x86_features(state, b, c, d);
-    }
+    const auto host = turbohap_probe::linux_x86_features();
+    if (!host.detected) return 1;
+    model = host.model;
+    identity = host.identity;
+    features = host.tokens;
 #elif defined(__linux__) && defined(__aarch64__)
-    if (getauxval(AT_HWCAP) & HWCAP_ASIMD) features += " neon";
-    std::string product, vendor, line;
-    std::getline(std::ifstream("/sys/class/dmi/id/product_name"), product);
-    std::getline(std::ifstream("/sys/class/dmi/id/sys_vendor"), vendor);
-    // On a heterogeneous processor, one core's MIDR cannot identify the machine.
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    std::set<std::string> parts, vendors;
-    while (std::getline(cpuinfo, line)) {
-        const auto value = line.find("0x");
-        if (value == std::string::npos) continue;
-        if (line.compare(0, 8, "CPU part") == 0) parts.insert(line.substr(value));
-        if (line.compare(0, 15, "CPU implementer") == 0) vendors.insert(line.substr(value));
-    }
-    std::ifstream compatible("/sys/firmware/devicetree/base/compatible", std::ios::binary);
-    if (!compatible) compatible.open("/proc/device-tree/compatible", std::ios::binary);
-    if (product == "NVIDIA_DGX_Spark") model = "gb10";
-    else if (turbohap_probe::is_tegra234(compatible)) model = "orin";
-    else if (vendors == std::set<std::string>{"0x41"} &&
-             (vendor.find("Google") != std::string::npos || product.find("Google") != std::string::npos)) {
-        if (parts == std::set<std::string>{"0xd4f"}) model = "axion";
-        if (parts == std::set<std::string>{"0xd8e"}) model = "axion-n3";
-    }
-    identity = product.empty() ? "Linux arm64" : product;
-    if (model == "orin") identity = "NVIDIA Tegra234 (Jetson Orin)";
-    for (const auto& part : parts) identity += " " + part;
+    const auto caps = turbohap_probe::linux_arm_features();
+    if (!caps.neon()) return 1;
+    features = caps.tokens();
+    const auto arm = turbohap_probe::linux_arm_identity();
+    model = arm.model;
+    identity = arm.description;
 #elif defined(__APPLE__) && defined(__aarch64__)
     char brand[256]{};
     size_t length = sizeof brand;

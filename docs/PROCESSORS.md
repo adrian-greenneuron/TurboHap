@@ -1,5 +1,7 @@
 # Which processors is TurboHap optimised for?
 
+The self-contained Linux downloads select an engine at startup. Use `bin/findhap --runtime-info` to see the detected features and selected engine. A native source build uses the local compiler to check its target.
+
 Build TurboHap on the computer that will run your analyses. For the processor families below, a native build automatically selects the family optimisations your compiler supports. The same installation gives you both Standard and low-memory (LM) mode. [Linux installation](INSTALL.md#linux) · [Mac installation](../MACOS.md#install)
 
 | Platform | Processor family | Optimised generations | Haplotype scanner in v1.9.0 |

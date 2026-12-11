@@ -48,4 +48,17 @@ inline std::string x86_features(unsigned state, unsigned b, unsigned c, unsigned
     }
     return features;
 }
+
+inline bool x86_v3(unsigned state, unsigned leaf1_ecx, unsigned leaf7_ebx, unsigned extended_ecx) {
+    // The x86-64 psABI levels are cumulative. Include all v2 prerequisites
+    // as well as AVX2, and require OS-enabled XMM and YMM state.
+    constexpr unsigned leaf1_required =
+        (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23) | // SSE3/SSSE3/SSE4, CX16, POPCNT
+        (1u << 12) | (1u << 22) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);  // FMA, MOVBE, XSAVE/OSXSAVE, AVX, F16C
+    constexpr unsigned leaf7_required = (1u << 3) | (1u << 5) | (1u << 8); // BMI1, AVX2, BMI2
+    constexpr unsigned extended_required = (1u << 0) | (1u << 5); // LAHF/SAHF and LZCNT
+    return (state & 6u) == 6u && (leaf1_ecx & leaf1_required) == leaf1_required &&
+        (leaf7_ebx & leaf7_required) == leaf7_required &&
+        (extended_ecx & extended_required) == extended_required;
+}
 }

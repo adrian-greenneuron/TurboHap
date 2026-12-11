@@ -21,7 +21,7 @@ endif()
 
 list(LENGTH OpenMP_CXX_LIBRARIES turbohap_omp_count)
 get_filename_component(turbohap_omp_name "${OpenMP_CXX_LIBRARIES}" NAME)
-if(APPLE AND turbohap_can_probe_host AND turbohap_native_request AND turbohap_apple_cpu
+if(APPLE AND turbohap_can_probe_host AND turbohap_native_request AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$"
         AND FINDHAP_APPLE_OPTIMISATIONS AND FINDHAP_MAC_MEMORY_DEFAULTS
         AND " ${turbohap_host_features} " MATCHES " neon " AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang"
         AND CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_CXX_FLAGS

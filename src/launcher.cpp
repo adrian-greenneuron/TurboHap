@@ -7,6 +7,9 @@
 #include <string>
 #include <system_error>
 #include <unistd.h>
+#ifdef TURBOHAP_SELF_CONTAINED_ENGINE
+#include <sys/prctl.h>
+#endif
 #include "platform_policy.hpp"
 #include "thread_request.hpp"
 #include "macos_policy.hpp"
@@ -105,6 +108,11 @@ static bool resumed_native_binding() {
 #endif
 
 int main(int argc, char* argv[]) {
+#ifdef TURBOHAP_SELF_CONTAINED_ENGINE
+    // exec resets the task name, including on CPU-placement re-exec.
+    // Naming is cosmetic and must not prevent inference.
+    (void)::prctl(PR_SET_NAME, "TurboHap", 0UL, 0UL, 0UL);
+#endif
     using namespace findhap::placement;
     bool low_memory = false, cpu_info = false, policy_seen = false;
     Policy policy = Policy::automatic;
