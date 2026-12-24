@@ -6,6 +6,9 @@
 #if FINDHAP_HAPLIST_INIT == 3
 #include <new>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #endif
 #if FINDHAP_HAPLIST_ASAN
 #include <sanitizer/asan_interface.h>
@@ -36,6 +39,22 @@ public:
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (memory == MAP_FAILED) throw std::bad_alloc();
         data_ = static_cast<int8_t*>(memory); bytes_ = bytes;
+    }
+    // Only a private anonymous library may drop pages. Leave both edge
+    // pages alone whenever they also contain a neighbouring segment.
+    void release_copied_slice(size_t offset, size_t bytes) const noexcept {
+#if defined(__linux__) && defined(MADV_DONTNEED)
+        static const long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0 || offset >= bytes_ || bytes > bytes_ - offset) return;
+        const size_t n = size_t(page);
+        const size_t skip = (n - offset % n) % n;
+        if (bytes <= skip) return;
+        const size_t length = (bytes - skip) / n * n;
+        if (length) (void)madvise(data_ + offset + skip, length, MADV_DONTNEED);
+#else
+        (void)offset;
+        (void)bytes;
+#endif
     }
     int8_t* get() const { return data_; }
     int8_t& operator[](size_t offset) const { return data_[offset]; }

@@ -14,7 +14,7 @@ class ExternalGenotypeCache {
     std::unique_ptr<size_t[]> offsets_;
     std::unique_ptr<uint8_t[]> packed_;
 #if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_NATIVE_CACHE
-    // The native-cache experiment keeps the original hot pointer type.
+    // The native cache retains its original pointer type.
     // Retention and reservation are independent from its allocation backend.
     std::unique_ptr<uint8_t[]> buffer_;
 #else

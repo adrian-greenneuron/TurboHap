@@ -6,7 +6,6 @@
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
 #include <sstream>
 #include <string>
 #ifndef FINDHAP_MAC_SCHEDULING
@@ -52,13 +51,6 @@ inline int proposed_blocktime = -1;
 inline bool wait_override() {
     return std::getenv("KMP_BLOCKTIME") || std::getenv("OMP_WAIT_POLICY") ||
            std::getenv("KMP_LIBRARY") || std::getenv("GOMP_SPINCOUNT");
-}
-inline int worker_blocktime() {
-#if defined(__APPLE__) && defined(__aarch64__) && FINDHAP_HAVE_KMP_BLOCKTIME
-    return kmp_get_blocktime();
-#else
-    return -1;
-#endif
 }
 inline bool placement_override() {
     return std::getenv("OMP_PLACES") || std::getenv("OMP_PROC_BIND") ||
@@ -106,19 +98,7 @@ inline void worker_enter() {
         const int error = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         if (error) std::fprintf(stderr, "TurboHap: worker QoS request failed: errno=%d; OS scheduling retained\n", error);
     }
-    // Optional diagnostics only; never creates genetic output files.
-    const char* path = std::getenv("FINDHAP_WORKER_TRACE_PATH");
-    if (path && *path) {
-        static std::mutex mutex;
-        qos_class_t qos = QOS_CLASS_UNSPECIFIED; int relative = 0;
-        const int error = pthread_get_qos_class_np(pthread_self(), &qos, &relative);
-        std::lock_guard<std::mutex> lock(mutex);
-        if (FILE* f = std::fopen(path, "a")) {
-            std::fprintf(f, "{\"worker\":%d,\"team\":%d,\"qos\":%u,\"qos_error\":%d,\"blocktime_ms\":%d}\n",
-                         omp_get_thread_num(), omp_get_num_threads(), unsigned(qos), error, worker_blocktime());
-            std::fclose(f);
-        }
-    }
+
 #endif
 }
 } // namespace findhap::macos

@@ -21,7 +21,10 @@
 #include <cmath>
 #include <cfenv>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cassert>
+#include <cerrno>
 #include <exception>
 #include <stdexcept>
 #include <limits>
@@ -33,11 +36,9 @@
 #include <utility>
 #include <vector>
 #include <fstream>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef FINDHAP_TEST_KERNEL_CONTRACTS
-#include <cassert>
-#endif
 #include "options_reader.hpp"
 #include "pedigree_reader.hpp"
 #include "prior_reader.hpp"
@@ -94,39 +95,13 @@ using ActiveGenotypeCache = ExternalGenotypeCache;
 #else
 using ActiveGenotypeCache = GenotypeCache;
 #endif
+#include "selector.hpp"
 #include "candidate_index.hpp"
 #if TURBOHAP_NATIVE_MILAN && defined(FINDHAP_LOW_MEMORY)
 #include "row_histogram_milan.hpp"
 #endif
-#ifndef FINDHAP_POP_SKIP_UNUSED
-#if !defined(FINDHAP_LOW_MEMORY) && (TURBOHAP_NATIVE_INTEL_WORKLOAD_PROFILE || TURBOHAP_NATIVE_CASCADE_LAKE || TURBOHAP_NATIVE_AMD_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN || \
-    (defined(__ARM_NEON) && (defined(FINDHAP_NATIVE_GB10) || defined(FINDHAP_AXION_STD_SUGGESTIONS))))
-#define FINDHAP_POP_SKIP_UNUSED 1
-#else
-#define FINDHAP_POP_SKIP_UNUSED 0
-#endif
-#endif
 #ifndef FINDHAP_PACKED_INHERITANCE
 #define FINDHAP_PACKED_INHERITANCE 1
-#endif
-#ifndef FINDHAP_PARALLEL_ASSIGNMENT_COUNTS
-#if (defined(__linux__) && defined(FINDHAP_NATIVE_GB10) && defined(__ARM_NEON)) || TURBOHAP_NATIVE_INTEL_WORKLOAD_PROFILE || TURBOHAP_NATIVE_CASCADE_LAKE || TURBOHAP_NATIVE_AMD_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN
-#define FINDHAP_PARALLEL_ASSIGNMENT_COUNTS 1
-#else
-#define FINDHAP_PARALLEL_ASSIGNMENT_COUNTS 0
-#endif
-#endif
-#ifndef FINDHAP_PARALLEL_ASSIGNMENT_OUTPUT
-#define FINDHAP_PARALLEL_ASSIGNMENT_OUTPUT FINDHAP_PARALLEL_ASSIGNMENT_COUNTS
-#endif
-#ifndef FINDHAP_SPLIT_TYPED_SNAPSHOT
-#if !defined(FINDHAP_LOW_MEMORY) && !FINDHAP_MMAP_PHASE_BUFFERS && \
-    (TURBOHAP_NATIVE_INTEL_WORKLOAD_PROFILE || TURBOHAP_NATIVE_CASCADE_LAKE || TURBOHAP_NATIVE_AMD_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN || (defined(__linux__) && defined(__ARM_NEON) && \
-    (defined(FINDHAP_NATIVE_GB10) || defined(FINDHAP_AXION_STD_SNAPSHOT))))
-#define FINDHAP_SPLIT_TYPED_SNAPSHOT 1
-#else
-#define FINDHAP_SPLIT_TYPED_SNAPSHOT 0
-#endif
 #endif
 // LM can retain the typed assignments through expansion. Standard's
 // measured compact snapshot and explicit split-snapshot overrides stay intact.
@@ -144,14 +119,13 @@ using ActiveGenotypeCache = GenotypeCache;
 #ifndef FINDHAP_POP_INDEX_LENGTH
 #define FINDHAP_POP_INDEX_LENGTH FINDHAP_INDEX_MIN_LENGTH
 #endif
-#include "profiling.hpp"
 #if FINDHAP_PEDIGREE_PLACEMENT
 #include "pedigree_placement.hpp"
 #endif
 #include "report_events.hpp"
-#include "library_profile.hpp"
 #include "integer_output.hpp"
 #include "library_output.hpp"
+#include "legacy_output_limits.hpp"
 #include "output_streams.hpp"
 #ifndef FINDHAP_INHERIT_RECORD_OUTPUT
 #define FINDHAP_INHERIT_RECORD_OUTPUT 0
@@ -327,6 +301,35 @@ static void configure_io_buffer(FILE* file) {
 
 static constexpr char ancestor_filter_filename[] = "ancestor_filter.tsv";
 
+// The optional event stream is opened at startup, before result files exist.
+// Resolve existing parent-directory links so paths such as ./hap.Xseg and an
+// absolute path to the same result cannot create a second writer for it.
+static void reject_event_result_collision() {
+    const char* event_path = std::getenv("TURBOHAP_REPORT_EVENTS");
+    if (!event_path || !*event_path) return;
+    std::error_code error;
+    const auto event = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(event_path), error);
+    if (error) return; // The optional event open reports an unusable path.
+    constexpr std::array<const char*, 14> results = {
+        "hap.Xseg", "do_not_distrib", "hap.filled", "hap.list", "hap.found",
+        "cross.overs", "hap.inherit", "allele.frequency", "haplotypes.txt",
+        "genotypes.filled", "ancestor_filter.tsv", "fort.26",
+        "cpp_diag.txt", "cpp_keephap.txt"
+    };
+    for (size_t i = 0; i < results.size(); ++i) {
+        // Chromosome results are written under a new staging directory, so
+        // their ordinary names in the working directory do not collide.
+        if (findhap::processing::by_chromosome && i < 10) continue;
+        const char* name = results[i];
+        std::error_code result_error;
+        const auto result = std::filesystem::weakly_canonical(
+            std::filesystem::absolute(name), result_error);
+        if (!result_error && event == result)
+            input_error("TURBOHAP_REPORT_EVENTS must not name a TurboHap result file");
+    }
+}
+
 using FileHandle = std::unique_ptr<FILE, decltype(&fclose)>;
 
 // Fortran OPEN without STATUS='REPLACE' preserves an existing file if no
@@ -335,8 +338,103 @@ class RunOutputs {
     struct File {
         FILE* stream;
         std::string path;
+        std::string staged;
+        bool existed = false;
+        off_t written = 0;
     };
     std::vector<File> files_;
+    const turbohap_reporting::Events* events_;
+    bool transactional_ = false;
+    std::filesystem::path staging_;
+
+    static bool same_file(const struct stat& left, const struct stat& right) noexcept {
+        return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+    }
+
+    void reject_alias(const std::string& path, int fd) const {
+        struct stat target{};
+        if (fstat(fd, &target) != 0) fail("inspect", path.c_str());
+        constexpr std::array<const char*, 7> inputs = {
+            "findhap.options", "pedigree.file", "genotypes.txt", "chromosome.data",
+            "hap.listpriors", "hap.foundpriors", "hap.Xseg"
+        };
+        for (const char* name : inputs) {
+            // A prior update intentionally reads and later rewrites hap.Xseg.
+            if (path == "hap.Xseg" && std::strcmp(name, "hap.Xseg") == 0) continue;
+            struct stat source{};
+            if (stat(name, &source) != 0) continue;
+            if (same_file(target, source)) {
+                char message[256];
+                std::snprintf(message, sizeof(message),
+                              "output %s aliases input %s", path.c_str(), name);
+                input_error(message);
+            }
+        }
+        if (events_ && events_->descriptor() >= 0) {
+            struct stat event{};
+            if (fstat(events_->descriptor(), &event) != 0)
+                input_error("cannot inspect optional event file");
+            if (same_file(target, event))
+                input_error("optional event file aliases a TurboHap result file");
+        }
+        for (const auto& earlier : files_) {
+            struct stat output{};
+            if (fstat(fileno(earlier.stream), &output) != 0)
+                fail("inspect", earlier.path.c_str());
+            if (same_file(target, output)) {
+                char message[256];
+                std::snprintf(message, sizeof(message),
+                              "output %s aliases output %s", path.c_str(), earlier.path.c_str());
+                input_error(message);
+            }
+        }
+    }
+
+    // In prior runs the physical descriptor belongs to a new staging file.
+    // Check the destination separately so staging cannot bypass the usual
+    // input, event and output alias protections.
+    void reject_destination_alias(const std::string& path) const {
+        struct stat link{};
+        if (lstat(path.c_str(), &link) != 0) {
+            if (errno == ENOENT) return;
+            fail("inspect", path.c_str());
+        }
+        if (S_ISLNK(link.st_mode) && path != "hap.Xseg")
+            input_error("prior result path is a symlink; use a regular output path");
+        struct stat target{};
+        if (stat(path.c_str(), &target) != 0 || !S_ISREG(target.st_mode))
+            fail("inspect", path.c_str());
+        constexpr std::array<const char*, 7> inputs = {
+            "findhap.options", "pedigree.file", "genotypes.txt", "chromosome.data",
+            "hap.listpriors", "hap.foundpriors", "hap.Xseg"
+        };
+        for (const char* name : inputs) {
+            if (path == "hap.Xseg" && std::strcmp(name, "hap.Xseg") == 0) continue;
+            struct stat source{};
+            if (stat(name, &source) == 0 && same_file(target, source)) {
+                char message[256];
+                std::snprintf(message, sizeof(message), "output %s aliases input %s",
+                              path.c_str(), name);
+                input_error(message);
+            }
+        }
+        if (events_ && events_->descriptor() >= 0) {
+            struct stat event{};
+            if (fstat(events_->descriptor(), &event) != 0)
+                input_error("cannot inspect optional event file");
+            if (same_file(target, event))
+                input_error("optional event file aliases a TurboHap result file");
+        }
+        for (const auto& earlier : files_) {
+            struct stat output{};
+            if (stat(earlier.path.c_str(), &output) == 0 && same_file(target, output)) {
+                char message[256];
+                std::snprintf(message, sizeof(message), "output %s aliases output %s",
+                              path.c_str(), earlier.path.c_str());
+                input_error(message);
+            }
+        }
+    }
 
     [[noreturn, gnu::cold, gnu::noinline]] static void fail(const char* operation, const char* path) {
         char message[160];
@@ -377,20 +475,52 @@ class RunOutputs {
     }
 
 public:
-    RunOutputs() = default;
+    explicit RunOutputs(const turbohap_reporting::Events& events, bool transactional = false)
+        : events_(&events), transactional_(transactional) {
+        if (transactional_) {
+            char name[] = ".turbohap-prior-results.XXXXXX";
+            const char* directory = mkdtemp(name);
+            if (!directory) input_error("cannot create temporary prior result directory");
+            staging_ = directory;
+        }
+    }
     RunOutputs(const RunOutputs&) = delete;
     RunOutputs& operator=(const RunOutputs&) = delete;
 
     ~RunOutputs() {
         if (!files_.empty()) discard_stale_tails();
+        if (!staging_.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(staging_, error);
+        }
     }
 
     FILE* open(std::string path) {
-        FileHandle file(fopen(path.c_str(), "r+"), fclose);
-        if (!file && errno == ENOENT) file.reset(fopen(path.c_str(), "w+"));
-        if (!file) fail("open", path.c_str());
+        if (transactional_) reject_destination_alias(path);
+        const std::string staged = transactional_ ? (staging_ / path).string() : path;
+        const bool existed = transactional_ &&
+            std::filesystem::exists(std::filesystem::symlink_status(path));
+        // Opening a pre-existing file for update does not truncate it. For a
+        // new file, O_EXCL avoids a creation race. A dangling output symlink
+        // may still name a separate destination; the fallback follows it
+        // without truncating anything, then checks the opened file identity.
+        int fd = ::open(staged.c_str(), O_RDWR);
+        if (fd < 0 && errno == ENOENT) {
+            fd = ::open(staged.c_str(), O_RDWR | O_CREAT | O_EXCL, 0666);
+            if (fd < 0 && errno == EEXIST)
+                fd = ::open(staged.c_str(), O_RDWR | O_CREAT, 0666);
+        }
+        if (fd < 0) fail("open", path.c_str());
+        FileHandle file(fdopen(fd, "r+"), fclose);
+        if (!file) {
+            const int saved_errno = errno;
+            close(fd);
+            errno = saved_errno;
+            fail("open", path.c_str());
+        }
+        reject_alias(path, fd);
         configure_io_buffer(file.get());
-        files_.push_back({file.get(), std::move(path)});
+        files_.push_back({file.get(), std::move(path), staged, existed});
         return file.release();
     }
 
@@ -412,6 +542,26 @@ public:
             }
             if (fclose(std::exchange(file.stream, nullptr)) != 0)
                 fail("close", file.path.c_str());
+            file.written = position;
+        }
+        if (transactional_) {
+            const auto publish = [&](const File& file) {
+                if (file.written == 0 && file.existed) {
+                    if (::unlink(file.staged.c_str()) != 0) fail("discard", file.path.c_str());
+                } else if (::rename(file.staged.c_str(), file.path.c_str()) != 0) {
+                    fail("publish", file.path.c_str());
+                }
+            };
+            // The prior summary is the working input. Publish it last so a
+            // failed result publication leaves the original summary intact.
+            for (const auto& file : files_)
+                if (file.path != "hap.Xseg") publish(file);
+            for (const auto& file : files_)
+                if (file.path == "hap.Xseg") publish(file);
+            std::error_code error;
+            std::filesystem::remove(staging_, error);
+            if (error) input_error("cannot remove temporary prior result directory");
+            staging_.clear();
         }
         files_.clear();
     }
@@ -533,11 +683,168 @@ static T prior_field(std::string_view record, size_t offset, size_t width) {
     return value;
 }
 
+static bool prior_space(char value) {
+    return value == ' ' || (value >= '\t' && value <= '\r');
+}
+
+static bool prior_only_space(std::string_view text) {
+    return std::all_of(text.begin(), text.end(), prior_space);
+}
+
+[[noreturn]] static void prior_record_error(const char* name, size_t line, const char* reason) {
+    const std::string message = std::string(name) + " line " + std::to_string(line) + ": " + reason;
+    input_error(message.c_str());
+}
+
+static int prior_leading_integer(std::string_view row, const char* name, size_t line) {
+    findhap_prior_reader::AssignmentReader fields(row);
+    int value = 0;
+    if (!fields.next(value)) prior_record_error(name, line, "expected a complete integer token");
+    const char* end = row.data() + row.size();
+    if (fields.position() != end && !prior_space(*fields.position()))
+        prior_record_error(name, line, "integer has trailing nonnumeric characters");
+    return value;
+}
+
+// Validate records as the normal loader reads them. The output files are
+// staged until both streams reach a valid EOF, so a malformed prior cannot
+// alter existing results or the working hap.Xseg input.
+class PriorLibraryValidator final : public prior_hot::RecordValidator {
+    int step = 1;
+    int declared = 0;
+    bool has_data = false;
+    bool draining = false;
+    size_t current_line = 0;
+public:
+    void data() { has_data = true; }
+    void drain_remaining() { draining = true; }
+    void separator(std::string_view row) {
+        if (row.size() < 57) prior_record_error("hap.listpriors", current_line, "truncated record header");
+        const int row_step = prior_field<int>(row, 33, 3);
+        const int hap = prior_field<int>(row, 20, 10);
+        const int chromosome = prior_field<int>(row, 30, 3);
+        const int segment = prior_field<int>(row, 36, 7);
+        const int start = prior_field<int>(row, 43, 8);
+        const int length = prior_field<int>(row, 51, 6);
+        if (hap != 0)
+            prior_record_error("hap.listpriors", current_line, "missing or misplaced next-step separator");
+        if (chromosome != 0 || segment != 0 || start != 0 || length != 0 ||
+            !has_data || row_step != step + 1 || row_step > declared ||
+            prior_field<double>(row, 0, 10) != 0 ||
+            prior_field<double>(row, 10, 10) != 0 ||
+            !prior_only_space(row.substr(57)))
+            prior_record_error("hap.listpriors", current_line, "invalid next-step separator");
+        step = row_step;
+        has_data = false;
+    }
+    void row(std::string_view row, size_t line) override {
+        current_line = line;
+        if (line == 1) {
+            declared = prior_leading_integer(row, "hap.listpriors", line);
+            if (declared < 1) prior_record_error("hap.listpriors", line, "step count must be positive");
+            return;
+        }
+        if (line == 2) return;
+        if (!draining) return;
+        if (row.size() < 57) prior_record_error("hap.listpriors", line, "truncated record header");
+        const int row_step = prior_field<int>(row, 33, 3);
+        const int hap = prior_field<int>(row, 20, 10);
+        if (hap == 0) {
+            separator(row);
+            return;
+        }
+        if (row_step != step)
+            prior_record_error("hap.listpriors", line, "missing or misplaced next-step separator");
+        // These records were not requested by the run, so the ordinary loader
+        // did not decode them. Validate their complete format while draining.
+        const int chromosome = prior_field<int>(row, 30, 3);
+        const int segment = prior_field<int>(row, 36, 7);
+        const int start = prior_field<int>(row, 43, 8);
+        const int length = prior_field<int>(row, 51, 6);
+        if (hap < 1 || chromosome < 1 || segment < 1 || start < 1 || length < 1 ||
+            row.size() < 58 + size_t(length) || row[57] != ' ')
+            prior_record_error("hap.listpriors", line, "invalid haplotype record");
+        const auto alleles = row.substr(58, size_t(length));
+        if (!std::all_of(alleles.begin(), alleles.end(), [](char allele) {
+                return allele >= '0' && allele <= '2';
+            }) || !prior_only_space(row.substr(58 + size_t(length))))
+            prior_record_error("hap.listpriors", line, "invalid or extra haplotype data");
+        has_data = true;
+    }
+    void end(size_t line) override {
+        if (line == 0) prior_record_error("hap.listpriors", 1, "missing step-count header");
+        if (line == 1) prior_record_error("hap.listpriors", 2, "missing column header");
+        if (step == declared && has_data) return;
+        prior_record_error("hap.listpriors", line + 1, "missing records for the final step");
+    }
+};
+
+class PriorAssignmentValidator final : public prior_hot::RecordValidator {
+    int max_segments;
+    int step = 1;
+    int declared = 0;
+    bool has_data = false;
+    bool draining = false;
+    size_t current_line = 0;
+public:
+    explicit PriorAssignmentValidator(int maximum) : max_segments(maximum) {}
+    void data() { has_data = true; }
+    void drain_remaining() { draining = true; }
+    void separator(int animal, int parent, int row_step, int segments,
+                   findhap_prior_reader::AssignmentReader& fields) {
+        if (animal != 0)
+            prior_record_error("hap.foundpriors", current_line, "missing or misplaced next-step separator");
+        if (parent != 0 || segments != 0 ||
+            !has_data || row_step != step + 1 || row_step > declared || !fields.finished())
+            prior_record_error("hap.foundpriors", current_line, "invalid next-step separator");
+        step = row_step;
+        has_data = false;
+    }
+    void row(std::string_view row, size_t line) override {
+        current_line = line;
+        if (line == 1) {
+            declared = prior_leading_integer(row, "hap.foundpriors", line);
+            if (declared < 1) prior_record_error("hap.foundpriors", line, "step count must be positive");
+            return;
+        }
+        if (line == 2) return;
+        if (!draining) return;
+        findhap_prior_reader::AssignmentReader fields(row);
+        int animal = 0, parent = 0, row_step = 0, segments = 0;
+        if (!fields.next(animal) || !fields.next(parent) ||
+            !fields.next(row_step) || !fields.next(segments))
+            prior_record_error("hap.foundpriors", line, "invalid assignment header");
+        if (animal == 0 && parent == 0 && segments == 0) {
+            separator(animal, parent, row_step, segments, fields);
+            return;
+        }
+        if (row_step != step)
+            prior_record_error("hap.foundpriors", line, "missing or misplaced next-step separator");
+        if (animal < 1 || parent < 1 || parent > 2 || segments < 1 || segments > max_segments)
+            prior_record_error("hap.foundpriors", line, "invalid assignment identity or segment count");
+        for (int s = 0; s < segments; ++s) {
+            int hap = 0;
+            if (!fields.next(hap) || hap < 0)
+                prior_record_error("hap.foundpriors", line, "missing or invalid haplotype reference");
+        }
+        if (!fields.finished())
+            prior_record_error("hap.foundpriors", line, "extra data after haplotype references");
+        has_data = true;
+    }
+    void end(size_t line) override {
+        if (line == 0) prior_record_error("hap.foundpriors", 1, "missing step-count header");
+        if (line == 1) prior_record_error("hap.foundpriors", 2, "missing column header");
+        if (step == declared && has_data) return;
+        prior_record_error("hap.foundpriors", line + 1, "missing records for the final step");
+    }
+};
+
 // Group by animal so repeated assignments still take effect in file order.
 // The map from original haplotype number to slot is fixed for this step.
-template<class Id, class Lookup, class Store>
-static int read_prior_assignment_batch(prior_hot::BlockRecords& file, int step, int segments, int maxhap,
-                                      int threads, Lookup lookup_animal, Store store) {
+template<class Id, class Lookup, class Resolve, class Store>
+static int read_prior_assignment_batch(prior_hot::BlockRecords& file, PriorAssignmentValidator& validator,
+                                      int step, int segments, int maxhap, int threads,
+                                      Lookup lookup_animal, Resolve resolve, Store store) {
     struct Row {
         std::string text;
         size_t offset;
@@ -564,21 +871,32 @@ static int read_prior_assignment_batch(prior_hot::BlockRecords& file, int step, 
                 header_error = "invalid hap.foundpriors header";
                 break;
             }
-            if (row_step > step) { finished = true; break; }
-            if (row.parent < 1 || row.parent > 2 || row_segments != segments) {
-                header_error = "hap.foundpriors parent/segment count is invalid";
+            if (row_step > step) {
+                validator.separator(id, row.parent, row_step, row_segments, fields);
+                finished = true;
                 break;
             }
+            if (row_step < step) {
+                header_error = "hap.foundpriors: missing or misplaced next-step separator";
+                break;
+            }
+            if (id < 1 || row_step != step || row.parent < 1 || row.parent > 2 || row_segments != segments) {
+                header_error = "hap.foundpriors step, parent or segment count is invalid";
+                break;
+            }
+            validator.data();
             row.animal = lookup_animal(id);
             row.offset = size_t(fields.position() - row.text.data());
             bytes += row.text.size();
             ++count;
         }
-        int invalid = 0;
+        const size_t no_invalid = count * size_t(segments);
+        size_t first_missing = no_invalid;
+        int invalid_format = 0;
         const bool parallel = workers > 1 && count * size_t(segments) >= 16384;
         #pragma omp parallel num_threads(workers) if(parallel)
         {
-            #pragma omp for schedule(static) reduction(|:invalid)
+            #pragma omp for schedule(static) reduction(|:invalid_format)
             for (int row_number = 0; row_number < int(count); ++row_number) {
                 const Row& row = rows[row_number];
                 findhap_prior_reader::AssignmentReader values(std::string_view(row.text).substr(row.offset));
@@ -586,27 +904,69 @@ static int read_prior_assignment_batch(prior_hot::BlockRecords& file, int step, 
                 for (int ss = 0; ss < segments; ++ss) {
                     int original;
                     if (!values.next(original) || original < 0 || original > maxhap) {
-                        invalid = 1; break;
+                        invalid_format = 1;
+                        break;
                     }
                     out[ss] = Id(original);
                 }
+                if (!values.finished()) invalid_format = 1;
             }
-            if (!invalid) {
+            if (!invalid_format) {
+                // Resolve in segment stripes, as in the original gather. This
+                // keeps active columns of the large mapping in cache.
                 constexpr int stripe_width = 16;
-                #pragma omp for schedule(static)
+                #pragma omp for schedule(static) reduction(min:first_missing)
                 for (int first = 0; first < segments; first += stripe_width) {
                     const int last = std::min(first + stripe_width, segments);
                     for (size_t ri = 0; ri < count; ++ri) {
                         const Row& row = rows[ri];
-                        if (row.animal <= 0) continue;
                         const Id* values = decoded.data() + ri * size_t(segments);
-                        for (int ss = first; ss < last; ++ss)
-                            store(row.parent, row.animal, ss + 1, int(values[ss]));
+                        for (int ss = first; ss < last; ++ss) {
+                            const int original = int(values[ss]);
+                            const int slot = resolve(ss + 1, original);
+                            if (slot == 0 && original != 0) {
+                                first_missing = std::min(first_missing, ri * segments + ss);
+                                continue;
+                            }
+                            if (row.animal > 0) store(row.parent, row.animal, ss + 1, slot);
+                        }
                     }
                 }
             }
         }
-        if (invalid) input_error("invalid haplotype number in hap.foundpriors");
+        if (invalid_format || first_missing != no_invalid) {
+            const auto fail = [&](int segment, bool present_field, int original) {
+                char message[256];
+                if (present_field) {
+                    snprintf(message, sizeof(message),
+                             "hap.foundpriors step %d segment %d: haplotype ID %d missing from hap.listpriors; check for a missing or misplaced next-step separator",
+                             step, segment, original);
+                } else {
+                    snprintf(message, sizeof(message), "hap.foundpriors step %d segment %d: invalid haplotype ID",
+                             step, segment);
+                }
+                input_error(message);
+            };
+            if (!invalid_format) {
+                const int ss = int(first_missing % segments);
+                fail(ss + 1, true, int(decoded[first_missing]));
+            }
+            // On a syntax error, replay this batch to report the first error
+            // in input order even when an earlier well-formed ID was absent.
+            for (size_t ri = 0; ri < count; ++ri) {
+                const Row& row = rows[ri];
+                findhap_prior_reader::AssignmentReader values(std::string_view(row.text).substr(row.offset));
+                for (int ss = 0; ss < segments; ++ss) {
+                    int original = 0;
+                    if (!values.next(original) || original < 0 || original > maxhap)
+                        fail(ss + 1, false, original);
+                    if (original != 0 && resolve(ss + 1, original) == 0)
+                        fail(ss + 1, true, original);
+                }
+                if (!values.finished())
+                    input_error("hap.foundpriors: extra data after haplotype references");
+            }
+        }
         if (header_error) input_error(header_error);
         loaded += int(count);
         // Release unusually long padded records instead of retaining many oversize buffers.
@@ -627,9 +987,11 @@ class HaplotypeTextBuffers {
     size_t found_capacity_;
 
 public:
-    explicit HaplotypeTextBuffers(size_t max_loci)
-        : list_(new char[max_loci + 61]), found_(new char[max_loci + 31]),
-          found_capacity_(max_loci + 31) {}
+    explicit HaplotypeTextBuffers(size_t max_chip_loci, size_t total_loci)
+        // A segment can contain loci from several chips. Its hap.list row is
+        // bounded by the map, not by the longest individual input chip.
+        : list_(new char[total_loci + 61]), found_(new char[max_chip_loci + 31]),
+          found_capacity_(max_chip_loci + 31) {}
 
     char* list() const noexcept { return list_.get(); }
     char* found(size_t required) {
@@ -650,16 +1012,19 @@ struct HapListRow {
     int id, chromosome, step, segment, start, length;
 };
 
-static void format_haplist_line(char* dest, const HapListRow& row) {
+static bool format_haplist_line(char* dest, const HapListRow& row) {
 #if FINDHAP_LIBRARY_FORMAT
-    turbohap_output::haplist_header<(FINDHAP_LIBRARY_FORMAT >= 2)>(dest, row.percent,
-        row.cumulative_percent, row.id, row.chromosome, row.step, row.segment, row.start, row.length);
+    if (!turbohap_output::haplist_header<(FINDHAP_LIBRARY_FORMAT >= 2)>(dest, row.percent,
+        row.cumulative_percent, row.id, row.chromosome, row.step, row.segment, row.start, row.length))
+        return false;
 #else
-    snprintf(dest, 59, "%10.5f%10.5f%10d%3d%3d%7d%8d%6d ", row.percent, row.cumulative_percent,
-             row.id, row.chromosome, row.step, row.segment, row.start, row.length);
+    if (snprintf(dest, 59, "%10.5f%10.5f%10d%3d%3d%7d%8d%6d ", row.percent, row.cumulative_percent,
+                 row.id, row.chromosome, row.step, row.segment, row.start, row.length) != 58)
+        return false;
 #endif
     for (int l = 0; l < row.length; ++l) dest[58 + l] = static_cast<char>(row.alleles[l] + '0');
     dest[58 + row.length] = '\n';
+    return true;
 }
 
 class HapListWriter {
@@ -676,20 +1041,18 @@ class HapListWriter {
 public:
     HapListWriter(int threads, char* single_row) : threads_(threads), single_row_(single_row) {
         if (std::fegetround() != FE_TONEAREST) threads_ = 1;
-#ifdef FINDHAP_LIBRARY_PROFILE
-        // The optional serial-format sampler updates shared counters.
-        threads_ = 1;
-#endif
     }
 
     void flush() {
         if (pending_.empty()) return;
         const int count = static_cast<int>(pending_.size());
-        #pragma omp parallel for schedule(static) num_threads(threads_) if(count >= 256)
+        int invalid = 0;
+        #pragma omp parallel for schedule(static) num_threads(threads_) if(count >= 256) reduction(|:invalid)
         for (int i = 0; i < count; ++i) {
             const Pending& p = pending_[i];
-            format_haplist_line(text_.get() + p.offset, p.row);
+            invalid |= !format_haplist_line(text_.get() + p.offset, p.row);
         }
+        if (invalid) input_error("hap.list frequency exceeds its 10-column legacy field");
         fwrite(text_.get(), 1, used_, stream_);
         pending_.clear();
         used_ = 0;
@@ -699,10 +1062,8 @@ public:
         const size_t bytes = 59 + static_cast<size_t>(row.length);
         if (threads_ == 1 || bytes > byte_budget) {
             if (used_) flush();
-            FINDHAP_LIBRARY_SAMPLE(format_sample, 3);
-            format_haplist_line(single_row_, row);
-            FINDHAP_LIBRARY_SAMPLE_END(format_sample);
-            FINDHAP_LIBRARY_SAMPLE(submit_sample, 4);
+            if (!format_haplist_line(single_row_, row))
+                input_error("hap.list frequency exceeds its 10-column legacy field");
             fwrite(single_row_, 1, bytes, output);
             return;
         }
@@ -721,7 +1082,7 @@ public:
 template<typename HaplotypeId>
 static size_t format_hapfound_line(char* hapfound_buf_io, int id, int pnt_val, int istep,
     int nsegs, const HaplotypeId* keephap_arr, int pnt_idx, int anml_idx, int maxanml) {
-    int pos = snprintf(hapfound_buf_io, 25, "%10d%2d%3d%6d   ", id, pnt_val, istep, nsegs);
+    int pos = turbohap_output::assignment_header(hapfound_buf_io, id, pnt_val, istep, nsegs);
     for (int s = 1; s <= nsegs; s++) {
         hapfound_buf_io[pos++] = ' ';
         int v = keephap_arr[KHIDX(pnt_idx, anml_idx, s, maxanml)];
@@ -746,13 +1107,10 @@ template<typename HaplotypeId>
 static void fast_write_hapfound_line(FILE* fp, HaplotypeTextBuffers& buffers, int id, int pnt_val, int istep,
     int nsegs, const HaplotypeId* keephap_arr, int pnt_idx, int anml_idx,
     int maxanml, int maxseg_dim) {
-    FINDHAP_LIBRARY_SAMPLE(format_sample, 0);
     // One separator plus up to ten decimal digits per segment, and the header.
     char* hapfound_buf_io = buffers.found(25 + size_t(11) * nsegs);
     const size_t bytes = format_hapfound_line(hapfound_buf_io, id, pnt_val, istep,
                                              nsegs, keephap_arr, pnt_idx, anml_idx, maxanml);
-    FINDHAP_LIBRARY_SAMPLE_END(format_sample);
-    FINDHAP_LIBRARY_SAMPLE(submit_sample, 1);
     fwrite(hapfound_buf_io, 1, bytes, fp);
 }
 
@@ -820,17 +1178,18 @@ static void write_typed_assignments(FILE* output, const HaplotypeId* assignments
 // serial writer barrier. The existing path handles an exceptionally wide row.
 template<typename HaplotypeId>
 static bool write_chromosome_assignments(const std::vector<ResultFiles>& results,
-    const int* startseg, const int* stopseg, int first_chromosome, int last_chromosome,
+    const int* startseg, const int* stopseg,
     const HaplotypeId* assignments, const int* ids, const int* genotyped,
     int animals, int max_animals, int step, int threads) {
-    if (threads < 2 || first_chromosome == last_chromosome) return false;
+    const int chromosomes = int(results.size());
+    if (threads < 2 || chromosomes < 2) return false;
     size_t widest = 0;
-    for (int c = first_chromosome; c <= last_chromosome; ++c)
-        if (results[c - first_chromosome].assignments)
-            widest = std::max(widest, 2 * (25 + size_t(11) * (stopseg[c - 1] - startseg[c - 1] + 1)));
+    for (int c = 0; c < chromosomes; ++c)
+        if (results[c].assignments)
+            widest = std::max(widest, 2 * (25 + size_t(11) * (stopseg[c] - startseg[c] + 1)));
     if (widest == 0) return true;
     if (widest > assignment_buffer_bytes) return false;
-    const int workers = std::min({threads, last_chromosome - first_chromosome + 1,
+    const int workers = std::min({threads, chromosomes,
                                  int(assignment_buffer_bytes / widest)});
     const size_t bytes_per_worker = assignment_buffer_bytes / workers;
     auto buffers = findhap::make_phase_buffer<char>(bytes_per_worker * workers);
@@ -840,12 +1199,12 @@ static bool write_chromosome_assignments(const std::vector<ResultFiles>& results
         findhap::macos::worker_enter();
         char* buffer = buffers.get() + size_t(omp_get_thread_num()) * bytes_per_worker;
         #pragma omp for schedule(dynamic,1)
-        for (int c = first_chromosome; c <= last_chromosome; ++c) {
+        for (int c = 0; c < chromosomes; ++c) {
             if (failure.failed()) continue;
-            FILE* file = results[c - first_chromosome].assignments;
+            FILE* file = results[c].assignments;
             if (!file) continue;
             try {
-                const int first = startseg[c - 1], segments = stopseg[c - 1] - first + 1;
+                const int first = startseg[c], segments = stopseg[c] - first + 1;
                 const auto* slice = assignments + KHIDX(1, 1, first, max_animals);
                 const size_t row_bytes = 2 * (25 + size_t(11) * segments);
                 size_t used = 0;
@@ -908,6 +1267,810 @@ static int nhash(int id, int mode, int* idtab, int isize, int& maxn) {
 
 
 // ============================================================================
+// ============================================================================
+// short18_listhap — Find haplotype from list (port of subroutine short18_listhap)
+// ============================================================================
+
+#if 1
+namespace findhap_exact_detail {
+inline void write_conflicts(int8_t* __restrict__ storeseg, uint64_t c0, uint64_t c1) {
+    while (c0) {
+        storeseg[__builtin_ctzll(c0)] = 5;
+        c0 &= c0 - 1;
+    }
+    while (c1) {
+        storeseg[64 + __builtin_ctzll(c1)] = 5;
+        c1 &= c1 - 1;
+    }
+}
+
+inline void write_fills(int8_t* __restrict__ hap_wr,
+                        uint64_t mz0, uint64_t mt0, uint64_t mz1, uint64_t mt1) {
+    while (mz0) {
+        hap_wr[__builtin_ctzll(mz0)] = 0;
+        mz0 &= mz0 - 1;
+    }
+    while (mt0) {
+        hap_wr[__builtin_ctzll(mt0)] = 2;
+        mt0 &= mt0 - 1;
+    }
+    while (mz1) {
+        hap_wr[64 + __builtin_ctzll(mz1)] = 0;
+        mz1 &= mz1 - 1;
+    }
+    while (mt1) {
+        hap_wr[64 + __builtin_ctzll(mt1)] = 2;
+        mt1 &= mt1 - 1;
+    }
+}
+
+inline void write_new_haplotype(int8_t* __restrict__ new_hap, int len, int maxlen,
+                                uint64_t z0, uint64_t t0, uint64_t z1, uint64_t t1) {
+    int l = 0;
+#ifdef __ARM_NEON
+    const int low_lim = std::min(len, 64);
+    for (; l + 16 <= low_lim; l += 16) {
+        vst1q_s8(new_hap + l,
+                 carbon18_neon::unpack_alleles16(uint16_t(z0 >> l), uint16_t(t0 >> l)));
+    }
+    if (len > 64 && l == 64) {
+        for (; l + 16 <= len; l += 16) {
+            const int s = l - 64;
+            vst1q_s8(new_hap + l,
+                     carbon18_neon::unpack_alleles16(uint16_t(z1 >> s), uint16_t(t1 >> s)));
+        }
+    }
+#elif defined(__AVX2__)
+    // Broadcast four mask bytes to both 128-bit lanes. Each output byte
+    // tests one bit, with lane order matching the encoder's movemask.
+    const auto shuffle = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const auto weights = _mm256_set1_epi64x(0x8040201008040201ULL);
+    const auto expand = [&](uint32_t mask) {
+        const auto bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(int(mask)), shuffle);
+        return _mm256_cmpeq_epi8(_mm256_and_si256(bytes, weights), weights);
+    };
+    for (; l + 32 <= len; l += 32) {
+        const auto zero = expand(uint32_t((l < 64 ? z0 : z1) >> (l & 63)));
+        const auto two  = expand(uint32_t((l < 64 ? t0 : t1) >> (l & 63)));
+        // The comparison returns -1 for a set bit.
+        const auto values = _mm256_add_epi8(_mm256_set1_epi8(1), _mm256_sub_epi8(zero, two));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(new_hap + l), values);
+    }
+#endif
+    for (; l < len; ++l) {
+        const uint64_t zb = (l < 64) ? ((z0 >> l) & 1ULL) : ((z1 >> (l - 64)) & 1ULL);
+        const uint64_t tb = (l < 64) ? ((t0 >> l) & 1ULL) : ((t1 >> (l - 64)) & 1ULL);
+        new_hap[l] = int8_t(1 + int(tb) - int(zb));
+    }
+    if (maxlen > len) {
+        std::memset(new_hap + len, 0, size_t(maxlen - len));
+    }
+}
+
+inline int fills_before_last_conflict(uint64_t c0, uint64_t c1, uint64_t m0, uint64_t m1) {
+    if (c1) {
+        const int hi = 63 - __builtin_clzll(c1);
+        return __builtin_popcountll(m0) +
+               __builtin_popcountll(m1 & ((uint64_t(1) << hi) - 1));
+    }
+    const int hi = 63 - __builtin_clzll(c0);
+    return __builtin_popcountll(m0 & ((uint64_t(1) << hi) - 1));
+}
+} // namespace findhap_exact_detail
+#endif
+
+// The ordered lookup can access order and frequency storage through views
+// retained across calls, including calls that bypass lookup preparation.
+template <int SWITCH_VAL>
+static bool short18_listhap(int8_t* __restrict__ storeseg, int8_t* __restrict__ haplist_arr, int* hapfreq_arr,
+    int* order_arr, int* __restrict__ suggest, int len, int maxlen, int* __restrict__ nhap_arr,
+    int maxhap, int seg, int maxseg, int* __restrict__ found, float errate,
+    short18_CandidateIndex* candidate_index = nullptr) {
+
+    (void)maxseg;
+    const int sugnum = 16;
+    const size_t haplotype_stride = maxlen;
+    const size_t seg_base = ((size_t)seg - 1) * maxhap * haplotype_stride;
+    const size_t freq_base = ((size_t)seg - 1) * maxhap;
+    const size_t ord_base = ((size_t)seg - 1) * (maxhap + 1);
+
+#if 1
+    if (candidate_index && candidate_index->exact_planes() && candidate_index->all_valid()) {
+        const auto qp = candidate_index->decode_query(storeseg);
+        if (qp.valid) {
+            uint64_t g0_0 = qp.g0[0], g0_1 = qp.g0[1];
+            uint64_t g1_0 = qp.g1[0], g1_1 = qp.g1[1];
+            uint64_t g2_0 = qp.g2[0], g2_1 = qp.g2[1];
+            uint64_t q0_0 = g0_0, q0_1 = g0_1;
+            uint64_t q2_0 = g2_0, q2_1 = g2_1;
+            int check = __builtin_popcountll(q0_0 | q2_0) + __builtin_popcountll(q0_1 | q2_1);
+
+            int fnd = 0, minhap = 1, minfreq = 99999999;
+            bool genotype_changed = false;
+            int starti = 1, stopi = 0;
+            const int startj = (SWITCH_VAL == 0) ? 1 : (sugnum + 1);
+            found[0] = 0;
+            found[1] = 0;
+
+            for (int j = startj; j <= sugnum + 2; ++j) {
+                int match_i = 0, match_ii = 0, previous_minhap = 0;
+                short18_findhap_ordered_scan::Bits128 h_win{};
+                bool matched = false;
+
+                if (j <= sugnum) {
+                    const int s_id = suggest[j - 1];
+                    if (s_id <= 0) continue;
+                    if (fnd == 1 && j <= sugnum / 2) continue;
+                    if (size_t(s_id) > candidate_index->size()) {
+                        if (s_id > maxhap || s_id > nhap_arr[(seg-1)*FINDHAP_NHAP_STRIDE])
+                            throw std::logic_error("short suggestion outside the live library");
+                        candidate_index->refresh(s_id, &haplist_arr[seg_base + size_t(s_id - 1) * haplotype_stride]);
+                        if (!candidate_index->all_valid())
+                            throw std::logic_error("invalid short suggestion allele");
+                    }
+                    const auto h = candidate_index->get_exact(s_id);
+                    const uint64_t c0 = (q0_0 & h.t0) | (q2_0 & h.z0);
+                    const uint64_t c1 = (q0_1 & h.t1) | (q2_1 & h.z1);
+                    const int k = __builtin_popcountll(c0) + __builtin_popcountll(c1);
+                    bool ok = true;
+                    if constexpr (SWITCH_VAL == 1) {
+                        ok = (k == 0);
+                    } else {
+                        if (float(k) > errate * float(check)) ok = false;
+                        else if (k > 0) {
+                            const uint64_t hk0 = h.z0 | h.t0, hk1 = h.z1 | h.t1;
+                            const uint64_t qk0 = q0_0 | q2_0, qk1 = q0_1 | q2_1;
+                            const int mb = findhap_exact_detail::fills_before_last_conflict(
+                                c0, c1, qk0 & ~hk0, qk1 & ~hk1);
+                            if (float(k) > errate * float(check - mb)) ok = false;
+                        }
+                    }
+                    if (ok && check > 0) {
+                        const uint64_t hk0 = h.z0 | h.t0, hk1 = h.z1 | h.t1;
+                        if (!(((q0_0 | q2_0) & hk0) | ((q0_1 | q2_1) & hk1))) ok = false;
+                    }
+                    if (ok) {
+                        matched = true;
+                        match_i = s_id;
+                        match_ii = s_id;
+                        previous_minhap = minhap;
+                        h_win = h;
+                    }
+                } else {
+                    if (j == sugnum + 1) starti = 1;
+                    stopi = nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE];
+                    minfreq = 99999999;
+
+#if FINDHAP_USE_ORDERED
+                    // Keep any active ordered view synchronized with appended rows
+                    // even if this search takes the check == 0 shortcut.
+                    if (candidate_index->has_ordered() &&
+                        candidate_index->ordered_count() != stopi &&
+                        starti < stopi) {
+                        (void)candidate_index->ordered(order_arr + ord_base, hapfreq_arr + freq_base,
+                                                       stopi, SWITCH_VAL == 1
+#ifdef FINDHAP_LOW_MEMORY
+                                                       , maxhap
+#endif
+                                                       );
+                    }
+#endif
+                    if (check == 0) {
+                        for (int i = starti; i <= stopi; ++i) {
+                            const int ii = order_arr[ord_base + i];
+                            if (ii == 0) continue;
+                            if constexpr (SWITCH_VAL == 1) {
+                                const int fq = hapfreq_arr[freq_base + (ii - 1)];
+                                if (fq < minfreq) {
+                                    minfreq = fq;
+                                    minhap = i;
+                                }
+                            }
+                            matched = true;
+                            match_i = i;
+                            match_ii = ii;
+                            previous_minhap = minhap;
+                            h_win = candidate_index->get_exact(ii);
+                            break;
+                        }
+                    } else {
+                        const float raw_limit = errate * float(check);
+                        const bool nonneg_limit = (SWITCH_VAL == 1) || (raw_limit >= 0.0f);
+                        const int max_conflicts = (SWITCH_VAL == 1) ? 0
+                            : (raw_limit >= float(len) ? len : int(raw_limit));
+
+                        short18_ActiveOrderedLookup* ordered = nullptr;
+#if FINDHAP_USE_ORDERED
+                        if (nonneg_limit && starti < stopi) {
+                            ordered = candidate_index->ordered(order_arr + ord_base,
+                                                               hapfreq_arr + freq_base,
+                                                               stopi, SWITCH_VAL == 1
+#ifdef FINDHAP_LOW_MEMORY
+                                                               , maxhap
+#endif
+                                                               );
+                        }
+#endif
+                        if (ordered) {
+                            const int win_i = ordered->next_accepted(
+                                starti, stopi, q0_0, q2_0, q0_1, q2_1,
+                                check, max_conflicts, errate, h_win);
+                            if (win_i <= stopi) {
+                                if constexpr (SWITCH_VAL == 1)
+                                    ordered->minimum(starti, win_i, minfreq, minhap);
+                                matched = true;
+                                match_i = win_i;
+                                match_ii = order_arr[ord_base + win_i];
+                                previous_minhap = minhap;
+                            }
+                        } else {
+                            const uint64_t qk0 = q0_0 | q2_0, qk1 = q0_1 | q2_1;
+                            const bool zero_tol = (SWITCH_VAL == 1) || (raw_limit >= 0.0f && raw_limit < 1.0f);
+                            for (int i = starti; i <= stopi; ++i) {
+                                const int ii = order_arr[ord_base + i];
+                                if (ii == 0) continue;
+                                if constexpr (SWITCH_VAL == 1) {
+                                    const int fq = hapfreq_arr[freq_base + (ii - 1)];
+                                    if (fq < minfreq) {
+                                        minfreq = fq;
+                                        minhap = i;
+                                    }
+                                }
+                                const auto h = candidate_index->get_exact(ii);
+                                const uint64_t c0 = (q0_0 & h.t0) | (q2_0 & h.z0);
+                                if (zero_tol) {
+                                    if (c0 || ((q0_1 & h.t1) | (q2_1 & h.z1))) continue;
+                                } else {
+                                    const uint64_t c1 = (q0_1 & h.t1) | (q2_1 & h.z1);
+                                    const int k = __builtin_popcountll(c0) + __builtin_popcountll(c1);
+                                    if (float(k) > raw_limit) continue;
+                                    if (k > 0) {
+                                        const uint64_t hk0 = h.z0 | h.t0, hk1 = h.z1 | h.t1;
+                                        const int mb = findhap_exact_detail::fills_before_last_conflict(
+                                            c0, c1, qk0 & ~hk0, qk1 & ~hk1);
+                                        if (float(k) > errate * float(check - mb)) continue;
+                                    }
+                                }
+                                const uint64_t hk0 = h.z0 | h.t0, hk1 = h.z1 | h.t1;
+                                if (!((qk0 & hk0) | (qk1 & hk1))) continue;
+                                matched = true;
+                                match_i = i;
+                                match_ii = ii;
+                                previous_minhap = minhap;
+                                h_win = h;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (matched) {
+                    if constexpr (SWITCH_VAL == 0) {
+                        const uint64_t c0 = (q0_0 & h_win.t0) | (q2_0 & h_win.z0);
+                        const uint64_t c1 = (q0_1 & h_win.t1) | (q2_1 & h_win.z1);
+                        if (c0 | c1) {
+                            genotype_changed = true;
+                            g0_0 &= ~c0; g1_0 &= ~c0; g2_0 &= ~c0;
+                            g0_1 &= ~c1; g1_1 &= ~c1; g2_1 &= ~c1;
+                            findhap_exact_detail::write_conflicts(storeseg, c0, c1);
+                        }
+                    }
+                    const uint64_t hk0 = h_win.z0 | h_win.t0, hk1 = h_win.z1 | h_win.t1;
+                    const uint64_t mz0 = q0_0 & ~hk0, mt0 = q2_0 & ~hk0;
+                    const uint64_t mz1 = q0_1 & ~hk1, mt1 = q2_1 & ~hk1;
+                    if (mz0 | mt0 | mz1 | mt1) {
+                        int8_t* __restrict__ hap_wr = &haplist_arr[seg_base + size_t(match_ii - 1) * haplotype_stride];
+                        findhap_exact_detail::write_fills(hap_wr, mz0, mt0, mz1, mt1);
+                        h_win.z0 |= mz0; h_win.t0 |= mt0;
+                        h_win.z1 |= mz1; h_win.t1 |= mt1;
+                        candidate_index->apply_fill(match_ii, mz0, mt0, mz1, mt1);
+                    }
+                    ++fnd;
+                    found[fnd - 1] = match_ii;
+                    const size_t freq_idx = freq_base + size_t(match_ii - 1);
+                    hapfreq_arr[freq_idx]++;
+
+                    if (fnd < 2) {
+                        q0_0 = g0_0 | (g1_0 & h_win.t0);
+                        q2_0 = g2_0 | (g1_0 & h_win.z0);
+                        q0_1 = g0_1 | (g1_1 & h_win.t1);
+                        q2_1 = g2_1 | (g1_1 & h_win.z1);
+                        check = __builtin_popcountll(q0_0 | q2_0) + __builtin_popcountll(q0_1 | q2_1);
+                    }
+
+                    if constexpr (SWITCH_VAL == 1) {
+                        if (hapfreq_arr[freq_idx] >
+                            hapfreq_arr[freq_base + order_arr[ord_base + minhap] - 1]) {
+                            const int hold = order_arr[ord_base + minhap];
+                            order_arr[ord_base + minhap] = order_arr[ord_base + match_i];
+                            order_arr[ord_base + match_i] = hold;
+                        } else {
+                            minhap = match_i;
+                        }
+                    } else {
+                        minhap = match_i;
+                    }
+#if FINDHAP_USE_ORDERED
+                    if constexpr (SWITCH_VAL == 1) {
+                        if (j > sugnum) candidate_index->changed_positions(match_i, minhap);
+                        else candidate_index->frequency_changed(match_ii);
+                    } else {
+                        candidate_index->frequency_changed(match_ii);
+                    }
+#endif
+                } else if (j > sugnum) {
+                    ++fnd;
+                    const int new_id = ++nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE];
+                    found[fnd - 1] = new_id;
+                    minhap = new_id;
+                    if (new_id > maxhap)
+                        haplotype_capacity_error(maxhap, seg);
+#if FINDHAP_LIBRARY_METADATA
+#if FINDHAP_METADATA_CHUNK > 1
+                    if ((minhap - 1) % FINDHAP_METADATA_CHUNK == 0) {
+                        const int end = minhap + std::min(maxhap - minhap, FINDHAP_METADATA_CHUNK - 1);
+                        #pragma omp simd
+                        for (int position = minhap; position <= end; ++position)
+                            order_arr[ord_base + position] = position;
+                    }
+#else
+                    order_arr[ord_base + minhap] = minhap;
+#endif
+#endif
+                    hapfreq_arr[freq_base + new_id - 1] = 1;
+                    int8_t* __restrict__ new_hap = &haplist_arr[seg_base + size_t(minhap - 1) * haplotype_stride];
+                    findhap_haplotype_init::publish_row(new_hap, maxlen);
+                    findhap_exact_detail::write_new_haplotype(
+                        new_hap, len, maxlen, q0_0, q2_0, q0_1, q2_1);
+                    candidate_index->append_known(new_id, {q0_0, q2_0, q0_1, q2_1});
+                }
+
+                if (fnd == 2) break;
+                if (j == sugnum + 1) starti = minhap;
+                else minhap = 1;
+            }
+
+            // Final backsolve for 1st haplotype from 2nd haplotype in bitplanes
+            const auto h2 = candidate_index->get_exact(found[1]);
+            const uint64_t f0_0 = (g0_0 & h2.z0) | (g1_0 & h2.t0);
+            const uint64_t f2_0 = (g2_0 & h2.t0) | (g1_0 & h2.z0);
+            const uint64_t f0_1 = (g0_1 & h2.z1) | (g1_1 & h2.t1);
+            const uint64_t f2_1 = (g2_1 & h2.t1) | (g1_1 & h2.z1);
+
+            const auto h1 = candidate_index->get_exact(found[0]);
+            if ((f0_0 & h1.t0) | (f2_0 & h1.z0) | (f0_1 & h1.t1) | (f2_1 & h1.z1))
+                return genotype_changed;
+
+            const uint64_t hk1_0 = h1.z0 | h1.t0, hk1_1 = h1.z1 | h1.t1;
+            const uint64_t mz0 = f0_0 & ~hk1_0, mt0 = f2_0 & ~hk1_0;
+            const uint64_t mz1 = f0_1 & ~hk1_1, mt1 = f2_1 & ~hk1_1;
+            if (mz0 | mt0 | mz1 | mt1) {
+                int8_t* __restrict__ hap1_wr = &haplist_arr[seg_base + size_t(found[0] - 1) * haplotype_stride];
+                findhap_exact_detail::write_fills(hap1_wr, mz0, mt0, mz1, mt1);
+                candidate_index->apply_fill(found[0], mz0, mt0, mz1, mt1);
+            }
+            return genotype_changed;
+        }
+    }
+#endif
+
+    // Unindexed (<16 loci or <64 rows) and arbitrary-byte fallback path.
+    int8_t short_segment[128];
+    int short_fill[128], short_conflict[128];
+    int8_t* __restrict__ segment = short_segment;
+    int* __restrict__ fill_arr = short_fill;
+    int* __restrict__ conflict_arr = short_conflict;
+    if (len > 128) {
+        static thread_local std::vector<int8_t> segment_storage;
+        static thread_local std::vector<int> fill_storage, conflict_storage;
+        if (segment_storage.size() < (size_t)len) {
+            segment_storage.resize(len);
+            fill_storage.resize(len);
+            conflict_storage.resize(len);
+        }
+        segment = segment_storage.data();
+        fill_arr = fill_storage.data();
+        conflict_arr = conflict_storage.data();
+    }
+    int check = 0, fnd = 0, minhap = 1, minfreq;
+    bool genotype_changed = false;
+    int starti, stopi, startj, ii, hold, miss, conflicts;
+
+#if FINDHAP_POP_VECTOR_SEGMENT || defined(__ARM_NEON)
+    check = findhap_population::normalise(storeseg, segment, len);
+#else
+    for (int l = 0; l < len; l++) {
+        segment[l] = storeseg[l];
+        if (segment[l] == 5) segment[l] = 1;
+        if (segment[l] != 1) check++;
+    }
+#endif
+    short18_CandidateIndex::Signature signature;
+    if (candidate_index) signature = candidate_index->encode(segment);
+
+    starti = 1;
+    if constexpr (SWITCH_VAL == 0) {
+        startj = 1;
+    } else {
+        startj = sugnum + 1;
+    }
+
+    found[0] = 0;
+    found[1] = 0;
+
+    for (int j = startj; j <= sugnum + 2; j++) {
+        if (j <= sugnum) {
+            if (suggest[j - 1] > 0) {
+                starti = suggest[j - 1];
+                stopi = suggest[j - 1];
+                if (fnd == 1 && j <= sugnum / 2) continue;
+            } else {
+                continue;
+            }
+        } else {
+            if (j == sugnum + 1) starti = 1;
+            stopi = nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE];
+        }
+
+        minfreq = 99999999;
+#if FINDHAP_USE_ORDERED
+        short18_ActiveOrderedLookup* ordered = nullptr;
+        if (candidate_index && j > sugnum) {
+            const bool batch = !candidate_index->exact_planes() &&
+                (SWITCH_VAL == 1 || (errate * check >= 0 && errate * check < 1)) &&
+                __builtin_popcountll(signature.zero | signature.two) >= 4;
+            // A strict scalar hit can promote an appended row into the
+            // indexed prefix. Synchronise before any such change of order.
+            if (batch || (SWITCH_VAL == 1 && starti < stopi && candidate_index->has_ordered() &&
+                          candidate_index->ordered_count() != stopi)) {
+                auto* prepared = candidate_index->ordered(order_arr + ord_base, hapfreq_arr + freq_base,
+                                                          stopi, SWITCH_VAL == 1
+#ifdef FINDHAP_LOW_MEMORY
+                                                          , maxhap
+#endif
+                                                          );
+                if (batch) ordered = prepared;
+            }
+        }
+#endif
+        // The optional clock covers the exact search and its acceptance work.
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+        const turbohap_reporting::StandardIndexTrace::Search fallback_search(
+            candidate_index && !ordered && j > sugnum && starti <= stopi
+                ? candidate_index->fallback_trace() : nullptr);
+#endif
+        const float limit_f = errate * check;
+        const bool zero_only = (SWITCH_VAL == 1) || (limit_f >= 0.0f && limit_f < 1.0f);
+
+        for (int i = starti; i <= stopi; i++) {
+#if FINDHAP_USE_ORDERED
+            int previous_minhap = 0;
+            if (ordered) {
+                i = ordered->next(i, stopi, signature.zero, signature.two);
+                if (i > stopi) break;
+            }
+#endif
+            if (j <= sugnum) {
+                ii = i;
+            } else {
+                ii = order_arr[ord_base + i];
+                if (ii == 0) continue;
+            }
+
+            const size_t freq_idx = freq_base + (ii - 1);
+            if constexpr (SWITCH_VAL == 1) {
+                if (
+#if FINDHAP_USE_ORDERED
+                    !ordered &&
+#endif
+                    hapfreq_arr[freq_idx] < minfreq) {
+                    minfreq = hapfreq_arr[freq_idx];
+                    minhap = i;
+                }
+            }
+            miss = 0;
+            conflicts = 0;
+            const int8_t* hap_ptr = &haplist_arr[seg_base + (ii - 1) * haplotype_stride];
+
+            if (candidate_index
+#if FINDHAP_USE_ORDERED && !FINDHAP_ORDERED_RECHECK
+                && !ordered
+#endif
+            ) {
+                const uint64_t bits = candidate_index->conflicts(signature, ii);
+                if constexpr (SWITCH_VAL == 1) {
+                    if (bits) goto label_50;
+                } else {
+                    if (__builtin_popcountll(bits) > limit_f) goto label_50;
+                }
+            }
+
+            if (candidate_index && candidate_index->full_count(signature, ii, conflicts))
+                goto population_counted;
+#if FINDHAP_POP_COMPLETE
+            if (candidate_index && candidate_index->complete(signature, ii)) {
+                conflicts = __builtin_popcountll(candidate_index->conflicts(signature, ii));
+                goto population_counted;
+            }
+#endif
+            conflicts = 0;
+#ifdef __ARM_NEON
+            if (zero_only) {
+                if (len >= 16) {
+                    const uint8x16_t v_one = vdupq_n_u8(1);
+                    int l = 0;
+                    for (; l + 16 <= len; l += 16) {
+                        const uint8x16_t abd = vreinterpretq_u8_s8(
+                            vabdq_s8(vld1q_s8(segment + l), vld1q_s8(hap_ptr + l)));
+                        if (vmaxvq_u8(vcgtq_u8(abd, v_one)) != 0) goto label_50;
+                    }
+                    if (l < len) {
+                        const uint8x16_t abd = vreinterpretq_u8_s8(
+                            vabdq_s8(vld1q_s8(segment + len - 16), vld1q_s8(hap_ptr + len - 16)));
+                        if (vmaxvq_u8(vcgtq_u8(abd, v_one)) != 0) goto label_50;
+                    }
+                } else if (len >= 8) {
+                    const uint8x8_t v_one8 = vdup_n_u8(1);
+                    const uint8x8_t a0 = vreinterpret_u8_s8(
+                        vabd_s8(vld1_s8(segment), vld1_s8(hap_ptr)));
+                    const uint8x8_t a1 = vreinterpret_u8_s8(
+                        vabd_s8(vld1_s8(segment + len - 8), vld1_s8(hap_ptr + len - 8)));
+                    const uint8x8_t m = vorr_u8(vcgt_u8(a0, v_one8), vcgt_u8(a1, v_one8));
+                    if (vget_lane_u64(vreinterpret_u64_u8(m), 0) != 0) goto label_50;
+                } else if (len >= 4) {
+                    uint32_t s_lo, s_hi, h_lo, h_hi;
+                    std::memcpy(&s_lo, segment, 4);
+                    std::memcpy(&s_hi, segment + len - 4, 4);
+                    std::memcpy(&h_lo, hap_ptr, 4);
+                    std::memcpy(&h_hi, hap_ptr + len - 4, 4);
+                    const int8x8_t sv = vreinterpret_s8_u64(
+                        vcreate_u64(uint64_t(s_lo) | (uint64_t(s_hi) << 32)));
+                    const int8x8_t hv = vreinterpret_s8_u64(
+                        vcreate_u64(uint64_t(h_lo) | (uint64_t(h_hi) << 32)));
+                    const uint8x8_t m = vcgt_u8(vreinterpret_u8_s8(vabd_s8(sv, hv)), vdup_n_u8(1));
+                    if (vget_lane_u64(vreinterpret_u64_u8(m), 0) != 0) goto label_50;
+                } else {
+                    int bad = 0;
+                    for (int l = 0; l < len; ++l) bad |= (std::abs(segment[l] - hap_ptr[l]) > 1);
+                    if (bad) goto label_50;
+                }
+            } else {
+                int l = 0;
+                const uint8x16_t v_one = vdupq_n_u8(1);
+                const int vector_end = len - len % 16;
+                while (l < vector_end) {
+                    constexpr int block_size = SWITCH_VAL == 0 ? 32 : 4096;
+                    const int block_end = l + std::min(vector_end - l, block_size);
+                    uint16x8_t v_acc = vdupq_n_u16(0);
+                    for (; l < block_end; l += 16) {
+                        int8x16_t s = vld1q_s8(segment + l);
+                        int8x16_t h = vld1q_s8(hap_ptr + l);
+                        uint8x16_t abd = vreinterpretq_u8_s8(vabdq_s8(s, h));
+                        uint8x16_t mask = vcgtq_u8(abd, v_one);
+                        uint8x16_t ones = vshrq_n_u8(mask, 7);
+                        v_acc = vpadalq_u8(v_acc, ones);
+                    }
+                    conflicts += (int)vaddvq_u32(vpaddlq_u16(v_acc));
+                    if (conflicts > limit_f) goto label_50;
+                }
+                for (; l < len; l++) {
+                    conflicts += (std::abs(segment[l] - hap_ptr[l]) > 1);
+                }
+            }
+#elif FINDHAP_POP_CONFLICT_BACKEND
+            conflicts = findhap_simd::scan<SWITCH_VAL, FINDHAP_POP_CONFLICT_BACKEND>(
+                segment, hap_ptr, len, limit_f);
+            if (conflicts < 0) goto label_50;
+#else
+            for (int begin = 0; begin < len;) {
+                const int end = begin + std::min(len - begin, 32);
+                #pragma omp simd reduction(+:conflicts)
+                for (int l = begin; l < end; l++) {
+                    conflicts += (std::abs(segment[l] - hap_ptr[l]) > 1);
+                }
+                if constexpr (SWITCH_VAL == 1) {
+                    if (conflicts > 0) goto label_50;
+                }
+                if (conflicts > limit_f) goto label_50;
+                begin = end;
+            }
+#endif
+
+        population_counted:
+            if constexpr (SWITCH_VAL == 1) {
+                if (conflicts > 0) goto label_50;
+            }
+            if (conflicts > limit_f) goto label_50;
+
+            if (conflicts == 0) {
+                int exact_count;
+                if (candidate_index && candidate_index->full_count(signature, ii, exact_count)) {
+                    miss = candidate_index->full_fill(signature, ii, fill_arr);
+                } else {
+                    for (int l = 0; l < len; l++) {
+                        if (hap_ptr[l] == 1 && segment[l] != 1) {
+                            fill_arr[miss] = l;
+                            miss++;
+                        }
+                    }
+                }
+            } else {
+                conflicts = 0;
+                for (int l = 0; l < len; l++) {
+                    if (std::abs(segment[l] - hap_ptr[l]) > 1) {
+                        conflict_arr[conflicts] = l;
+                        conflicts++;
+                        if (conflicts > errate * (check - miss)) goto label_50;
+                    } else {
+                        if (hap_ptr[l] == 1 && segment[l] != 1) {
+                            fill_arr[miss] = l;
+                            miss++;
+                        }
+                    }
+                }
+            }
+
+            if (check - miss == 0 && check > 0) continue;
+#if FINDHAP_USE_ORDERED
+            if constexpr (SWITCH_VAL == 1)
+                if (ordered) ordered->minimum(starti, i, minfreq, minhap);
+            previous_minhap = minhap;
+#endif
+            if (conflicts > 0) {
+                genotype_changed = true;
+                for (int m = 0; m < conflicts; m++) {
+                    storeseg[conflict_arr[m]] = 5;
+                }
+            }
+            if (miss > 0) {
+                int8_t* __restrict__ hap_wr = &haplist_arr[seg_base + (ii - 1) * haplotype_stride];
+                for (int m = 0; m < miss; m++) {
+                    hap_wr[fill_arr[m]] = segment[fill_arr[m]];
+                }
+                if (candidate_index) candidate_index->refresh(ii, hap_wr);
+            }
+            fnd++;
+            found[fnd - 1] = ii;
+            hapfreq_arr[freq_idx]++;
+            check = 0;
+#if FINDHAP_POP_VECTOR_SEGMENT || defined(__ARM_NEON)
+            check = findhap_population::backsolve(segment, hap_ptr, storeseg, len);
+#else
+            for (int l = 0; l < len; l++) {
+                segment[l] = 2 * segment[l] - hap_ptr[l];
+                if (storeseg[l] == 5) segment[l] = 1;
+                if (segment[l] != 1) check++;
+            }
+#endif
+            if (candidate_index && fnd < 2) signature = candidate_index->encode(segment);
+            if constexpr (SWITCH_VAL == 1) {
+                if (hapfreq_arr[freq_idx] >
+                    hapfreq_arr[freq_base + order_arr[ord_base + minhap] - 1]) {
+                    hold = order_arr[ord_base + minhap];
+                    order_arr[ord_base + minhap] = order_arr[ord_base + i];
+                    order_arr[ord_base + i] = hold;
+                } else {
+                    minhap = i;
+                }
+            } else {
+                minhap = i;
+            }
+#if FINDHAP_USE_ORDERED
+            if (candidate_index) {
+                if constexpr (SWITCH_VAL == 1) {
+                    if (j > sugnum) candidate_index->changed_positions(i, previous_minhap);
+                    else candidate_index->frequency_changed(ii);
+                } else {
+                    candidate_index->frequency_changed(ii);
+                }
+            }
+#endif
+            goto label_75;
+        label_50:
+            continue;
+        }
+        if (j > sugnum) {
+            fnd++;
+            nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE]++;
+            found[fnd - 1] = nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE];
+            minhap = nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE];
+            if (nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE] > maxhap)
+                haplotype_capacity_error(maxhap, seg);
+#if FINDHAP_LIBRARY_METADATA
+#if FINDHAP_METADATA_CHUNK > 1
+            if ((minhap-1)%FINDHAP_METADATA_CHUNK==0) {
+                const int end=minhap+std::min(maxhap-minhap,FINDHAP_METADATA_CHUNK-1);
+                #pragma omp simd
+                for(int position=minhap;position<=end;++position)order_arr[ord_base+position]=position;
+            }
+#else
+            order_arr[ord_base + minhap]=minhap;
+#endif
+#endif
+            hapfreq_arr[freq_base + nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE] - 1] = 1;
+            int8_t* __restrict__ new_hap = &haplist_arr[seg_base + (minhap - 1) * haplotype_stride];
+            findhap_haplotype_init::publish_row(new_hap, maxlen);
+            for (int l = 0; l < len; l++) {
+                new_hap[l] = segment[l];
+            }
+            for (int l = len; l < maxlen; l++) {
+                new_hap[l] = 0;
+            }
+            if (candidate_index) candidate_index->refresh(nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE], new_hap);
+        }
+    label_75:
+        if (fnd == 2) break;
+        if (j == sugnum + 1) {
+            starti = minhap;
+        } else {
+            minhap = 1;
+        }
+    }
+
+    {
+        const int8_t* __restrict__ hap2 = &haplist_arr[seg_base + (found[1] - 1) * haplotype_stride];
+        for (int l = 0; l < len; l++) {
+            if (storeseg[l] == 5 || hap2[l] == 1) {
+                segment[l] = 1;
+            } else {
+                segment[l] = 2 * storeseg[l] - hap2[l];
+            }
+        }
+    }
+    {
+        const int8_t* hap1 = &haplist_arr[seg_base + (found[0] - 1) * haplotype_stride];
+#if (FINDHAP_POP_FINAL_SCAN_NEON && defined(__ARM_NEON)) || FINDHAP_POP_FINAL_SCAN_X86
+        if (!findhap_population::final_fill_positions(segment,hap1,len,fill_arr,miss))
+            return genotype_changed;
+#else
+        miss = 0;
+        for (int l = 0; l < len; l++) {
+            if (std::abs(segment[l] - hap1[l]) > 1) {
+                return genotype_changed;
+            } else {
+                if (hap1[l] == 1 && segment[l] != 1) {
+                    miss++;
+                    fill_arr[miss - 1] = l;
+                }
+            }
+        }
+#endif
+        if (miss > 0) {
+            int8_t* __restrict__ hap1_wr = &haplist_arr[seg_base + (found[0] - 1) * haplotype_stride];
+            for (int m = 0; m < miss; m++) {
+                hap1_wr[fill_arr[m]] = segment[fill_arr[m]];
+            }
+            if (candidate_index) candidate_index->refresh(found[0], hap1_wr);
+        }
+    }
+    return genotype_changed;
+}
+
+// The same machine code and panel positions serve both sides of the comparison.
+#if !FINDHAP_USE_ORDERED || !FINDHAP_ORDERED_RECHECK
+#error "Deeper screen requires ordered lookup with recheck"
+#endif
+// Fixed private policy for this comparison, using each segment's actual length.
+static constexpr float deep19_limit = 4.0f;
+#ifdef FINDHAP_LOW_MEMORY
+static constexpr int one_end19 = 299;
+static constexpr int panel_cap19 = 2;
+#else
+static constexpr int one_end19 = 265;
+static constexpr int panel_cap19 = 6;
+#endif
+static constexpr int first_six20 = 801;
+static inline bool one_only19(int length){return length>128 && length<=one_end19;}
+static inline bool six20(int length){
+#ifdef FINDHAP_LOW_MEMORY
+    (void)length;
+    return false;
+#else
+    return panel_cap19==6 && length>=first_six20;
+#endif
+}
 // listhap — Find haplotype from list (port of subroutine listhap)
 // ============================================================================
 
@@ -997,24 +2160,40 @@ static bool listhap(int8_t* __restrict__ storeseg, int8_t* __restrict__ haplist_
 
         minfreq = 99999999;
 #if FINDHAP_USE_ORDERED
+        // Conservative per-query bound. Switching still admits no conflicts.
+        // Batch the original first mask at three. Four or more stay individual.
+        const float screen_bound = SWITCH_VAL == 1 ? 0.0f : errate * check;
         ActiveOrderedLookup* ordered = nullptr;
-        if (candidate_index && j > sugnum &&
-            (SWITCH_VAL == 1 || (errate * check >= 0 && errate * check < 1)) &&
-            __builtin_popcountll(signature.zero | signature.two) >= 4) {
-            ordered = candidate_index->ordered(order_arr + ord_base, hapfreq_arr + freq_base,
-                                               nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE], SWITCH_VAL == 1
+        if (candidate_index && j > sugnum) {
+            const bool batch = screen_bound >= 0 && screen_bound < 4 &&
+                __builtin_popcountll(signature.zero | signature.two) >= 4;
+            // A strict scalar hit can promote an appended row into the
+            // indexed prefix. Synchronise before any such change of order.
+            if (batch || (SWITCH_VAL == 1 && starti < stopi && candidate_index->has_ordered() &&
+                          candidate_index->ordered_count() != stopi)) {
+                auto* prepared = candidate_index->ordered(order_arr + ord_base, hapfreq_arr + freq_base,
+                                                          stopi, SWITCH_VAL == 1
 #ifdef FINDHAP_LOW_MEMORY
-                                               , maxhap
+                                                          , maxhap
 #endif
-                                               );
+                                                          );
+                if (batch) ordered = prepared;
+            }
         }
+#endif
+        // The optional clock covers the exact search and its acceptance work.
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+        const turbohap_reporting::StandardIndexTrace::Search fallback_search(
+            candidate_index && !ordered && j > sugnum && starti <= stopi
+                ? candidate_index->fallback_trace() : nullptr);
 #endif
         // Search list in frequency order
         for (int i = starti; i <= stopi; i++) {
 #if FINDHAP_USE_ORDERED
             int previous_minhap = 0;
             if (ordered) {
-                i = ordered->next(i, stopi, signature.zero, signature.two);
+                i = ordered->next(i, stopi, signature.zero, signature.two,
+                                  static_cast<unsigned>(screen_bound));
                 if (i > stopi) break;
             }
 #endif
@@ -1026,7 +2205,6 @@ static bool listhap(int8_t* __restrict__ storeseg, int8_t* __restrict__ haplist_
             }
 
             const size_t freq_idx = freq_base + (ii - 1);
-            FINDHAP_COUNT(2);
             if (
 #if FINDHAP_USE_ORDERED
                 !ordered &&
@@ -1049,6 +2227,12 @@ static bool listhap(int8_t* __restrict__ storeseg, int8_t* __restrict__ haplist_
 #endif
             ) {
                 const uint64_t bits = candidate_index->conflicts(signature, ii);
+#if FINDHAP_USE_ORDERED
+                if (ordered && screen_bound < deep19_limit && candidate_index->extended17()) {
+                    if (candidate_index->excess17<SWITCH_VAL==1>(signature,ii,bits,
+                            static_cast<unsigned>(screen_bound))) goto label_50;
+                } else
+#endif
                 if constexpr (SWITCH_VAL == 1) {
                     if (bits) goto label_50;
                 } else {
@@ -1066,7 +2250,6 @@ static bool listhap(int8_t* __restrict__ storeseg, int8_t* __restrict__ haplist_
                 goto population_counted;
             }
 #endif
-            FINDHAP_COUNT(3);
             // Phase 1: count conflicts in 16 signed-byte lanes with ARM NEON.
             // Explicit byte intrinsics avoid scalar C++ integer promotion.
             conflicts = 0;
@@ -1079,7 +2262,7 @@ static bool listhap(int8_t* __restrict__ storeseg, int8_t* __restrict__ haplist_
                     // Error-tolerant searches can reject once a partial count
                     // exceeds the same limit used by the complete count. The
                     // zero-error path already rejects on each conflicting vector.
-                    constexpr int block_size = SWITCH_VAL == 0 ? 32 : 4096;
+                    constexpr int block_size = SWITCH_VAL == 0 ? 128 : 4096;
                     const int block_end = l + std::min(vector_end - l, block_size);
                     uint16x8_t v_acc = vdupq_n_u16(0);
                     for (; l < block_end; l += 16) {
@@ -1211,9 +2394,6 @@ static bool listhap(int8_t* __restrict__ storeseg, int8_t* __restrict__ haplist_
             // Switch order if more frequent
             if constexpr (SWITCH_VAL == 1) {
                 // Population startup has a dense active order prefix.
-#ifdef FINDHAP_TEST_KERNEL_CONTRACTS
-                assert(order_arr[ord_base + minhap] > 0);
-#endif
                 if (hapfreq_arr[freq_idx] >
                     hapfreq_arr[freq_base + order_arr[ord_base + minhap] - 1]) {
                     hold = order_arr[ord_base + minhap];
@@ -1347,14 +2527,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     std::unique_ptr<float[]> linkREL, patREL;
     std::unique_ptr<int8_t[]> genotype, genovec;
     std::unique_ptr<int8_t[]> haplotype;
-    std::unique_ptr<int[]> loc1, locN, prog, gprog, pntloc;
-    std::unique_ptr<int[]> locate1, locateN, phaps;
+    std::unique_ptr<int[]> prog, gprog, pntloc;
+    std::unique_ptr<int[]> phaps;
     std::unique_ptr<int[]> ped, chiplist_arr;
     std::unique_ptr<int[]> loclist, chiplen, called;
     std::unique_ptr<int[]> animkey, nhap_arr, missall, keyvec;
     std::unique_ptr<int[]> listeqn, ids, eqns, missadd;
     std::unique_ptr<int[]> startloc, prevstartloc;
-    std::unique_ptr<int[]> len_arr, prevlen, chro, chip_arr;
+    std::unique_ptr<int[]> len_arr, prevlen, chro, chromosome_slot, chip_arr;
     std::unique_ptr<uint8_t[]> high;
     std::unique_ptr<int[]> startseg, stopseg, proghaps;
     std::unique_ptr<int[]> nfreq, ofreq, sumfreq_arr, birth;
@@ -1369,12 +2549,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
     std::vector<int> untyped_animals, untyped_snapshot_row;
 #endif
-#if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 0 && \
-    !defined(FINDHAP_LOW_MEMORY) && !FINDHAP_SPLIT_TYPED_SNAPSHOT
-    findhap::ReusableSnapshotBuffer<HaplotypeId, FINDHAP_PHASE_STD_SNAPSHOT_REUSE == 2> prevkeephap;
-#else
     findhap::PhaseBuffer<HaplotypeId> prevkeephap;
-#endif
 #if FINDHAP_SPLIT_TYPED_SNAPSHOT
     findhap::PhaseBuffer<HaplotypeId> prev_typed_assignments;
     std::vector<int> previous_row;
@@ -1382,18 +2557,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #endif
 #if FINDHAP_HAPLIST_INIT == 3
     findhap_haplotype_init::MappedLibrary haplist_arr;
-#if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 0 && !defined(FINDHAP_LOW_MEMORY)
-    findhap::ReusableSnapshotBuffer<int8_t, FINDHAP_PHASE_STD_SNAPSHOT_REUSE == 2> prevhaplist;
-#else
     findhap::PhaseBuffer<int8_t> prevhaplist;
-#endif
 #else
     std::unique_ptr<int8_t[]> haplist_arr;
-#if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 0 && !defined(FINDHAP_LOW_MEMORY)
-    findhap::ReusableSnapshotBuffer<int8_t, FINDHAP_PHASE_STD_SNAPSHOT_REUSE == 2> prevhaplist;
-#else
     findhap::PhaseBuffer<int8_t> prevhaplist;
-#endif
 #endif
     std::vector<size_t> prevhap_offsets;
     std::unique_ptr<int8_t[]> hapseg_arr;
@@ -1418,10 +2585,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     char cthrds[3] = {0};
     char chro1_s[3], chroN_s[3];
     char sex;
-    int64_t location, totlngth, maxlngth;
     int mosthap[4], mosthaps[4], search, usable;
     int maxped, loci, nloci, maxped2, mismatch, maxhap;
-    int chrome, chrome1, chromes, idnum;
+    int idnum;
     int prevseg, prevsegs;
     int n13, n13a, hold, cross_arr[2], ncross, pnthap[2], where_arr[2][2];
     int maxl, maxloci, missing, anmlmiss, high1, nhigh, nmed, pedx[2];
@@ -1443,9 +2609,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     int gencode[6][6];
     int64_t genfreq[10];
     int threads, nthr;
+    reject_event_result_collision();
     turbohap_reporting::Events report_events;
     report_events.phase("Input and workspace setup", "started");
-    FINDHAP_PHASE(setup_trace, "setup");
 
     int* fields[] = {&iters, &XChrom, &maxlen, &minlen, &steps, &maxhap,
                      &hapout, &genout, &damout, &listout};
@@ -1491,7 +2657,8 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     FILE* fp15 = hap_list_priors.get();
     FILE* fp16 = hap_found_priors.get();
     configure_io_buffer(fp15); configure_io_buffer(fp16);
-    prior_hot::BlockRecords library_records(fp15, input_error), assignment_records(fp16, input_error);
+    prior_hot::BlockRecords library_records(fp15, input_error, "hap.listpriors");
+    prior_hot::BlockRecords assignment_records(fp16, input_error, "hap.foundpriors");
     prior_study::NextStepReadAhead next_prior;
 
     if (exist15 && (!fp15 || !fp16 || !exist22))
@@ -1500,8 +2667,21 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     if (exist15) {
         // Read the prior count before opening hap.Xseg as an output.
         FileHandle previous(fopen("hap.Xseg", "r"), fclose);
-        if (!previous || fscanf(previous.get(), "%d", &prior_high1) != 1)
-            input_error("invalid prior hap.Xseg");
+        if (!previous) input_error("cannot read prior hap.Xseg");
+        prior_hot::BlockRecords summary(previous.get(), input_error, "hap.Xseg");
+        std::string_view row;
+        if (!summary.next(row)) prior_record_error("hap.Xseg", 1, "missing reference count");
+        prior_high1 = prior_leading_integer(row, "hap.Xseg", 1);
+        if (prior_high1 < 0) prior_record_error("hap.Xseg", 1, "negative reference count");
+        if (!summary.next(row)) prior_record_error("hap.Xseg", 2, "missing X-segment boundary");
+        if (prior_leading_integer(row, "hap.Xseg", 2) < 1)
+            prior_record_error("hap.Xseg", 2, "invalid X-segment boundary");
+        size_t line = 2;
+        while (summary.next(row)) {
+            ++line;
+            if (!prior_only_space(row))
+                prior_record_error("hap.Xseg", line, "unexpected extra summary record");
+        }
     }
 
     // ---------------------------------------------------- Initialize variables
@@ -1547,38 +2727,44 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
     // ------------------------------------------- Get loci, chromes from chromosome.data
     loci = 0;
-    chromes = 0;
-    chrome1 = 99999;
+    // The external chromosome label is an identifier, not an array index.
+    std::vector<int> chromosome_labels, loc1, locN;
     {
         findhap::input::MapReader map(fp14);
         findhap::input::MapRecord record;
         while (map.read(record)) {
             loci++;
-            chrome1 = std::min(record.chromosome, chrome1);
-            chromes = std::max(record.chromosome, chromes);
+            if (chromosome_labels.empty() || chromosome_labels.back() != record.chromosome) {
+                chromosome_labels.push_back(record.chromosome);
+                loc1.push_back(loci);
+                locN.push_back(loci);
+            } else {
+                locN.back() = loci;
+            }
             chips = record.chips;
         }
     }
-    legacy_printf(" %d loci on %d chromosomes read from chromosome.data\n", loci, chromes);
+    if (chromosome_labels.empty()) input_error("chromosome.data contains no markers");
+    const int chromosome_count = int(chromosome_labels.size());
+    const int last_chromosome_label = chromosome_labels.back();
+    legacy_printf(" %d loci on %d chromosomes read from chromosome.data\n", loci, chromosome_count);
     rewind(fp14);
     const bool chromosome_processing = findhap::processing::by_chromosome;
-    const int chromosome_count = chromes - chrome1 + 1;
     if (chromosome_processing && exist15 && chromosome_count > 1)
         input_error("chromosome processing needs a separate reference count per chromosome; "
                     "run each chromosome with its own prior files");
-    if (XChrom == 0) XChrom = chromes + 1;
-    if (XChrom < chromes) {
-        status_printf(" %d X must be last chromosome %d\n", XChrom, chromes);
-        exit(0); // The baseline uses a bare STOP for an invalid X chromosome.
+    if (XChrom == 0) XChrom = last_chromosome_label + 1;
+    if (XChrom < last_chromosome_label) {
+        char message[128];
+        snprintf(message, sizeof(message), "configured X chromosome %d precedes the last mapped chromosome %d",
+                 XChrom, last_chromosome_label);
+        input_error(message);
     }
 
     // Allocate chromosome arrays
-    loc1.reset(new int[(size_t)(chromes + 1)]);
-    locN.reset(new int[(size_t)(chromes + 1)]);
-    locate1.reset(new int[(size_t)(chromes + 1)]);
-    locateN.reset(new int[(size_t)(chromes + 1)]);
-    startseg.reset(new int[(size_t)(chromes + 1)]);
-    stopseg.reset(new int[(size_t)(chromes + 1)]);
+    std::vector<int64_t> physical_lengths(chromosome_count);
+    startseg.reset(new int[chromosome_count]);
+    stopseg.reset(new int[chromosome_count]);
     chiplist_arr.reset(new int[(size_t)loci * (chips + 2)]); // (loci, 0:chips+1) → loci*(chips+2)
     memset(chiplist_arr.get(), 0, (size_t)loci * ((size_t)chips + 2) * sizeof(int));
     loclist.reset(new int[(size_t)(chips + 1)]);
@@ -1586,9 +2772,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
     memset(chiplen.get(), 0, (chips + 1) * sizeof(int));
     maxloci = 0;
-    maxlngth = 0;
-    for (int c = 1; c <= chromes; c++) { loc1[c - 1] = 99999999; locN[c - 1] = 0; }
-    for (int c = 1; c <= chromes; c++) { locate1[c - 1] = 999999999; locateN[c - 1] = 0; }
     int total_loci = loci;  // Save final loci count for array strides
     loci = 0;
 
@@ -1597,12 +2780,17 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     findhap::input::MapReader map(fp14);
     findhap::input::MapRecord record;
     const int expected_chips = chips;
+    int map_slot = 0, first_position = 0;
     while (map.read(record)) {
-        if (record.chips != expected_chips || record.chromosome > chromes || loci >= total_loci)
+        if (loci >= total_loci) input_error("chromosome.data changed while loading the map");
+        if (loci == locN[map_slot]) ++map_slot;
+        if (record.chips != expected_chips || record.chromosome != chromosome_labels[map_slot])
             input_error("chromosome.data changed while loading the map");
-        chrome = record.chromosome; nloci = record.within;
-        loc = record.overall; location = record.position;
+        nloci = record.within;
         loci++;
+        if (loci == loc1[map_slot]) first_position = record.position;
+        if (loci == locN[map_slot])
+            physical_lengths[map_slot] = int64_t(record.position) - int64_t(first_position) + 1;
         for (chipn = 1; chipn <= chips; chipn++) {
             loclist[chipn - 1] = record.chip_loci[chipn - 1];
         }
@@ -1621,17 +2809,19 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         // chiplist(loci, 0) = loci; chiplist(loci, chips+1) = loci
         chiplist_arr[CHIPIDX(loci, 0, total_loci)] = loci;
         chiplist_arr[CHIPIDX(loci, chips + 1, total_loci)] = loci;
-        loc1[chrome - 1] = std::min(loci, loc1[chrome - 1]);
-        locN[chrome - 1] = std::max(loci, locN[chrome - 1]);
-        locate1[chrome - 1] = std::min(location, static_cast<int64_t>(locate1[chrome - 1]));
-        locateN[chrome - 1] = std::max(location, static_cast<int64_t>(locateN[chrome - 1]));
         maxloci = std::max(nloci, maxloci);
-        maxlngth = std::max(maxlngth, static_cast<int64_t>(locateN[chrome - 1]) - locate1[chrome - 1] + 1);
         maxl = 0;
         for (int c = 1; c <= chips; c++) maxl = std::max(maxl, chiplen[c - 1]);
     }
     if (loci != total_loci) input_error("chromosome.data changed while loading the map");
     }
+    int64_t totlngth = 0;
+    for (const int64_t length : physical_lengths) {
+        if (length <= 0 || length > std::numeric_limits<int64_t>::max() - totlngth)
+            input_error("physical length of chromosome.data is outside the supported range");
+        totlngth += length;
+    }
+    const int64_t maxlngth = *std::max_element(physical_lengths.begin(), physical_lengths.end());
     legacy_printf("\n");
     legacy_printf(" %d missing genotype code\n", missing);
 
@@ -1655,9 +2845,8 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     ngen = 0;
     size_t genotype_entries = 0;
     size_t genotype_cache_bytes = 0;
-    HaplotypeTextBuffers text_buffers(maxl);
+    HaplotypeTextBuffers text_buffers(maxl, loci);
     {
-        FINDHAP_PHASE(genotype_count_trace, "genotype_count");
         // Validate in the existing counting pass; no extra full genotype scan.
         int tmp_id, tmp_chipn, tmp_loc;
         auto tmp_geno = std::make_unique<int8_t[]>(maxl);
@@ -1712,6 +2901,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     len_arr.reset(new int[(size_t)(loci + 1)]);    // 0:loci
     prevlen.reset(new int[(size_t)(loci + 1)]);
     chro.reset(new int[(size_t)(loci)]);
+    chromosome_slot.reset(new int[(size_t)(loci)]);
     linkREL.reset(new float[(size_t)(maxped + 1)]);
     patREL.reset(new float[(size_t)(maxped + 1)]);
     if (!chromosome_processing) high = std::make_unique<uint8_t[]>(maxped);
@@ -1726,6 +2916,8 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     nhash(0, -1, ids.get(), maxped2, maxn);
     animkey[0] = 0;  // animkey(0) = 0
     nped = 0;
+    bool wide_crossover_id = false;
+    bool has_male = false;
     {
     findhap::PedigreeReader reader(fp10);
     findhap::PedigreeReader::Record record;
@@ -1735,11 +2927,13 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         pnt2 = record.dam; bday = record.birth;
         nped++;
         sexv[nped - 1] = sex;
+        has_male |= sex == 'M';
         ped[IDX2(1, nped, 2)] = pnt1;
         ped[IDX2(2, nped, 2)] = pnt2;
         if (pnt1 <= 0) ped[IDX2(1, nped, 2)] = 0;
         if (pnt2 <= 0) ped[IDX2(2, nped, 2)] = 0;
         animkey[nped] = idnum;  // 1-based
+        wide_crossover_id |= idnum > turbohap_output::crossover_id_limit;
         birth[nped - 1] = bday;
         if (bday > today) today = bday;
         if (bday < baseyr) nbase++;
@@ -1783,6 +2977,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
     // Get # animals in hap.foundpriors
     if (exist15) {
+        report_events.phase("Prior assignment counting", "started");
         skip_prior_headers(assignment_records);
         nprior = 0;
         std::string record;
@@ -1792,7 +2987,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             if (pstep > 1) break;
             nprior++;
         }
+        report_events.phase("Prior assignment counting", "completed");
         legacy_printf(" %d animals with data in hap.foundpriors\n", nprior / 2);
+        if (turbohap_reporting::modern_stdout())
+            turbohap_reporting::stdout_clock().print("Counted %d parental records in hap.foundpriors\n", nprior);
         assignment_records.rewind_stream();
         legacy_printf("  %d high-density animals in prior data\n", high1);
     }
@@ -1812,7 +3010,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     rewind(fp13);
     size_t cache_next = 0;
     {
-    FINDHAP_PHASE(genotype_cache_trace, "genotype_cache");
     findhap::input::Validator input(fp13, maxl, chiplen.get(), chips, findhap::input::policy, false);
 
 
@@ -1864,25 +3061,57 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     if (chromosome_processing) {
         chromosome_high.resize(checked_array_count<uint8_t>("chromosome coverage", maxped, chromosome_count));
         locus_chromosome.resize(loci);
-        for (int c = chrome1; c <= chromes; ++c) {
-            if (locN[c - 1] == 0) continue;
-            std::fill(locus_chromosome.begin() + loc1[c - 1] - 1,
-                      locus_chromosome.begin() + locN[c - 1], c - chrome1);
+        for (int c = 0; c < chromosome_count; ++c) {
+            std::fill(locus_chromosome.begin() + loc1[c] - 1,
+                      locus_chromosome.begin() + locN[c], c);
         }
         status_printf(" Coverage and output quality are calculated per chromosome\n");
     }
+    const auto segments_in = [&](int slot, int step_length) {
+        return 1 + (locN[slot] - loc1[slot]) / step_length;
+    };
+    turbohap_output::require_field("hap.inherit", "chromosome", last_chromosome_label, 1, 9999);
+    if (listout != 0)
+        turbohap_output::require_field("hap.found", "step", steps, 1, 99);
     int abs_maxseg = 0;
     size_t haplist_strides = 0;
-    for (int length : step_lengths) {
+    const auto reject_false_x = [&](int step, int chromosome, int segment) {
+        const std::string message = "unsafe no-X segment layout at step " + std::to_string(step) +
+            ", chromosome " + std::to_string(chromosome) + ", segment " + std::to_string(segment) +
+            ": legacy FindHap would apply male-X handling to this autosomal segment. "
+            "TurboHap stopped before opening result files; --x-corrections does not fix this case.";
+        input_error(message.c_str());
+    };
+    for (int stage = 0; stage < steps; ++stage) {
+        const int length = step_lengths[stage];
+        const int output_step = stage + 1;
+        const bool writes_library = listout == 1 || (listout == -1 && output_step == steps);
         int segments = 0;
-        for (int chromosome = chrome1; chromosome <= chromes; ++chromosome) {
-            const int last = locN[chromosome - 1];
-            const int first = std::min(loc1[chromosome - 1], last);
-            const int added = 1 + (last - first) / length;
+        for (int c = 0; c < chromosome_count; ++c) {
+            const int added = segments_in(c, length);
             if (added > std::numeric_limits<int>::max() - 1 - segments)
                 input_error("segment count exceeds the supported index range");
             segments += added;
+            const int markers = locN[c] - loc1[c] + 1;
+            // Chromosome scope reproduces the legacy no-X sentinel for each
+            // non-X chromosome. Its final segment becomes a false X when all
+            // of that chromosome's segments contain one marker.
+            if (has_male && chromosome_processing && chromosome_labels[c] != XChrom && added == markers)
+                reject_false_x(output_step, chromosome_labels[c], added);
+            if (writes_library) {
+                const int longest_segment = 1 + (markers - 1) / added;
+                const int last_start = (chromosome_processing ? markers : locN[c]) - longest_segment + 1;
+                turbohap_output::require_library_geometry(chromosome_labels[c], output_step,
+                    chromosome_processing ? added : segments, last_start, longest_segment);
+                if (chromosome_processing) turbohap_output::require_assignment_geometry(output_step, added);
+            }
         }
+        // In whole-genome scope the no-X sentinel is the total locus count.
+        // It is reachable only when every segment contains one marker.
+        if (has_male && !chromosome_processing && XChrom != last_chromosome_label && segments == loci)
+            reject_false_x(output_step, last_chromosome_label, segments);
+        if (writes_library && !chromosome_processing)
+            turbohap_output::require_assignment_geometry(output_step, segments);
         abs_maxseg = std::max(abs_maxseg, segments);
         haplist_strides = std::max(haplist_strides,
             checked_array_count<int8_t>("haplotype library", segments, length));
@@ -1895,6 +3124,12 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     const size_t progeny_stride = size_t(maxhap) + 1;
     const size_t order_entries = checked_array_count<int>("haplotype order", progeny_stride, abs_maxseg);
     const size_t crossover_bytes = checked_array_count<char>("crossover output", 80 * 10, abs_maxseg);
+    // Pedigree IDs are positive. A breakpoint can use the segment's
+    // length plus one, and parent haplotype IDs are bounded by maxhap.
+    const bool check_crossover_width = wide_crossover_id ||
+        abs_maxseg > turbohap_output::crossover_segment_limit ||
+        maxhap > turbohap_output::crossover_segment_limit ||
+        step_lengths.back() >= turbohap_output::crossover_segment_limit;
     const size_t progeny_scratch_entries = checked_array_count<int>("progeny scratch", progeny_stride, threads);
 
     // The genotype record mapping is immutable from this point. A parent
@@ -1906,20 +3141,26 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     }
     const size_t progeny_entries = checked_array_count<HaplotypeId>("progeny haplotypes", totprog, abs_maxseg);
 
+    PriorLibraryValidator prior_library_validator;
+    PriorAssignmentValidator prior_assignment_validator(abs_maxseg);
+    if (exist15) {
+        library_records.set_validator(prior_library_validator);
+        assignment_records.set_validator(prior_assignment_validator);
+    }
+
     // Validate input and workspace dimensions before opening legacy results.
     // ----------------------------------------------------- Output data files
     std::unique_ptr<ChromosomeResultDirectory> result_directory;
-    RunOutputs outputs;
+    RunOutputs outputs(report_events, exist15 && !chromosome_processing);
     ResultFiles legacy_results;
     std::vector<ResultFiles> chromosome_results;
     if (chromosome_processing) {
         result_directory = std::make_unique<ChromosomeResultDirectory>();
         chromosome_results.resize(chromosome_count);
-        for (int c = chrome1; c <= chromes; ++c) {
-            if (locN[c - 1] == 0) continue;
-            const auto directory = result_directory->staging() / ("chr" + std::to_string(c));
+        for (int c = 0; c < chromosome_count; ++c) {
+            const auto directory = result_directory->staging() / ("chr" + std::to_string(chromosome_labels[c]));
             std::filesystem::create_directory(directory);
-            chromosome_results[c - chrome1] = open_result_files(outputs, directory, genout, hapout, listout);
+            chromosome_results[c] = open_result_files(outputs, directory, genout, hapout, listout);
         }
     } else {
         legacy_results = open_result_files(outputs, {}, genout, hapout, listout);
@@ -1968,13 +3209,12 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     if (exist15) advise_dense_prior_pages(fromprog.get(),progeny_entries*sizeof(HaplotypeId));
 
     // ------------------------------------- Start with maxlen, end with minlen
-    FINDHAP_END(setup_trace);
     if (turbohap_reporting::modern_stdout())
         turbohap_reporting::stdout_clock().print("Inputs: %d pedigree animals; %d genotype records; %d loci; %d chromosomes\n",
-                                                maxped, cache_ngen, loci, chromes);
+                                                maxped, cache_ngen, loci, chromosome_count);
     report_events.phase("Input and workspace setup", "completed");
 #if FINDHAP_PEDIGREE_PLACEMENT
-    const auto pedigree_assignment = findhap::pedigree_placement::requested_mode(threads, chromes - chrome1 + 1);
+    const auto pedigree_assignment = findhap::pedigree_placement::requested_mode(threads, chromosome_count);
     const auto pedigree_cores = findhap::pedigree_placement::fixed_cores(threads, pedigree_assignment);
     const auto pedigree_rates = pedigree_assignment == findhap::pedigree_placement::Mode::weighted
         ? findhap::pedigree_placement::relative_rates(pedigree_cores) : std::vector<double>{};
@@ -1989,7 +3229,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #if FINDHAP_LM_IN_PLACE_ASSIGNMENTS
         const bool read_assignments_in_place = step > 1 && !exist15;
 #endif
-        FINDHAP_PHASE(step_trace, "step", step);
         report_events.emit("step_start", step);
         if (step == 1) {
             legacy_printf("\n");
@@ -2091,8 +3330,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             prevkeephap.reset();
             prevkeephap = findhap::make_phase_buffer<HaplotypeId>(
                 size_t(2) * previous_untyped_rows * prevsegs);
-#elif FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 0 && !defined(FINDHAP_LOW_MEMORY)
-            prevkeephap.prepare((size_t)2 * maxped * prevsegs);
 #else
             prevkeephap = findhap::make_phase_buffer<HaplotypeId>((size_t)2 * maxped * prevsegs);
 #endif
@@ -2163,12 +3400,8 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 previous_bytes += bytes;
             }
             }
-#if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 0 && !defined(FINDHAP_LOW_MEMORY)
-            prevhaplist.prepare(previous_bytes);
-#else
             prevhaplist.reset();
             prevhaplist = findhap::make_phase_buffer<int8_t>(previous_bytes);
-#endif
             memcpy(prevlen.get(), len_arr.get(), (loci + 1) * sizeof(int));
 #if FINDHAP_SPLIT_TYPED_SNAPSHOT
             #pragma omp parallel for schedule(static) num_threads(threads)
@@ -2185,12 +3418,16 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                         findhap_packed::pack(destination + row * previous_row_bytes,
                                              source + original * prevmaxlen, size_t(len_arr[ss + 1]));
                     }
-                    continue;
+                } else {
+                    for (size_t id = 0; id < rows; ++id) {
+                        findhap_packed::pack(destination + id*previous_row_bytes, source + id*prevmaxlen,
+                                             size_t(len_arr[ss+1]));
+                    }
                 }
-                for (size_t id = 0; id < rows; ++id) {
-                    findhap_packed::pack(destination + id*previous_row_bytes, source + id*prevmaxlen,
-                                         size_t(len_arr[ss+1]));
-                }
+#if defined(FINDHAP_LOW_MEMORY) && FINDHAP_HAPLIST_INIT == 3 && defined(__linux__)
+                const size_t slice_bytes = size_t(maxhap) * prevmaxlen;
+                haplist_arr.release_copied_slice(size_t(ss) * slice_bytes, slice_bytes);
+#endif
             }
             memcpy(prevstartloc.get(), startloc.get(), (loci + 1) * sizeof(int));
         }
@@ -2204,44 +3441,41 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         legacy_printf("  chromosome      length     markers    segments\n");
         Xseg = loci;
         maxseg = 0;
-        totlngth = 0;
         startloc[0] = 0;
         len_arr[0] = 1;
-        for (chrome = chrome1; chrome <= chromes; chrome++) {
-            if (loc1[chrome - 1] > locN[chrome - 1]) loc1[chrome - 1] = locN[chrome - 1];
-            segs = 1 + (locN[chrome - 1] - loc1[chrome - 1]) / maxlen;
+        for (int c = 0; c < chromosome_count; ++c) {
+            const int label = chromosome_labels[c];
+            segs = segments_in(c, maxlen);
             for (seg = maxseg + 1; seg <= maxseg + segs; seg++) {
                 startloc[seg] = startloc[seg - 1] + len_arr[seg - 1];
-                len_arr[seg] = (locN[chrome - 1] - startloc[seg] + 1) / (maxseg + segs - seg + 1);
-                chro[seg - 1] = chrome;
+                len_arr[seg] = (locN[c] - startloc[seg] + 1) / (maxseg + segs - seg + 1);
+                chro[seg - 1] = label;
+                chromosome_slot[seg - 1] = c;
             }
-            if (chrome == XChrom) Xseg = maxseg + 1;
-            startseg[chrome - 1] = maxseg + 1;
-            stopseg[chrome - 1] = maxseg + segs;
+            if (label == XChrom) Xseg = maxseg + 1;
+            startseg[c] = maxseg + 1;
+            stopseg[c] = maxseg + segs;
             maxseg += segs;
-            legacy_printf("%12d%12ld%12d%12d\n", chrome,
-                   (long)(locateN[chrome - 1] - locate1[chrome - 1] + 1),
-                   locN[chrome - 1] - loc1[chrome - 1] + 1, segs);
-            totlngth += locateN[chrome - 1] - locate1[chrome - 1] + 1;
+            legacy_printf("%12d%12" PRId64 "%12d%12d\n", label, physical_lengths[c],
+                   locN[c] - loc1[c] + 1, segs);
         }
         std::vector<uint8_t> local_x_context;
         std::vector<uint8_t> local_legacy_maternal;
         if (chromosome_processing) {
             local_x_context.resize(size_t(maxseg) + 1);
             local_legacy_maternal.resize(chromosome_count);
-            for (int c = chrome1; c <= chromes; ++c) {
-                if (locN[c - 1] == 0) continue;
-                const int first = startseg[c - 1], last = stopseg[c - 1];
-                const int markers = locN[c - 1] - loc1[c - 1] + 1;
+            for (int c = 0; c < chromosome_count; ++c) {
+                const int first = startseg[c], last = stopseg[c];
+                const int markers = locN[c] - loc1[c] + 1;
                 // A standalone autosome uses its locus count as the no-X
                 // sentinel. When every segment is one locus, it is reachable.
                 const int segments = last - first + 1;
-                if (c == XChrom)
+                if (chromosome_labels[c] == XChrom)
                     std::fill(local_x_context.begin() + first, local_x_context.begin() + last + 1, 1);
                 else if (markers == segments)
                     local_x_context[last] = 1;
                 // The legacy progeny check uses the preceding loop's endpoint.
-                local_legacy_maternal[c - chrome1] = c == XChrom || segments + 1 >= markers;
+                local_legacy_maternal[c] = chromosome_labels[c] == XChrom || segments + 1 >= markers;
             }
         }
         const auto uses_x_context = [&](int s) {
@@ -2251,14 +3485,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         if (chromosome_processing && step == steps) {
             crossover_destinations.resize(maxseg);
             for (int s = 1; s <= maxseg; ++s)
-                crossover_destinations[s - 1] = chromosome_results[chro[s - 1] - chrome1].crossovers;
+                crossover_destinations[s - 1] = chromosome_results[chromosome_slot[s - 1]].crossovers;
         }
         legacy_printf("\n");
         legacy_printf(" %d total segments across chromosomes\n", maxseg);
         if (step == 1) {
             legacy_printf(" %d maximum loci on individual chromosome\n", maxloci);
-            legacy_printf(" %ld physical length of longest chromosome\n", (long)maxlngth);
-            legacy_printf(" %ld total length of genome processed\n", (long)totlngth);
+            legacy_printf(" %" PRId64 " physical length of longest chromosome\n", maxlngth);
+            legacy_printf(" %" PRId64 " total length of genome processed\n", totlngth);
         }
         legacy_printf("\n");
 
@@ -2268,7 +3502,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #endif
         report_events.phase("Library initialization", "started", step);
 
-        FINDHAP_PHASE(initialization_trace, "step_initialization", step);
 #if FINDHAP_HAPLIST_INIT == 3
         if (step > 1) haplist_arr.allocate(haplist_capacity_bytes);
 #endif
@@ -2276,13 +3509,13 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #if FINDHAP_LIBRARY_METADATA
         if(step>1){hapfreq_arr.allocate(size_t(maxhap)*abs_maxseg);order_arr.allocate((size_t(maxhap)+1)*abs_maxseg);}
 #endif
-        if (!exist15) {
-            advise_sparse_library_pages(haplist_arr.get(), haplist_capacity_bytes);
+        // These tables reserve capacity for every segment, even when loading priors.
+        // Keep unused capacity sparse without changing the dense pedigree arrays.
+        advise_sparse_library_pages(haplist_arr.get(), haplist_capacity_bytes);
 #if FINDHAP_LIBRARY_METADATA
-            advise_sparse_library_pages(hapfreq_arr.get(), hapfreq_entries * sizeof(int));
-            advise_sparse_library_pages(order_arr.get(), order_entries * sizeof(int));
+        advise_sparse_library_pages(hapfreq_arr.get(), hapfreq_entries * sizeof(int));
+        advise_sparse_library_pages(order_arr.get(), order_entries * sizeof(int));
 #endif
-        }
         // Initialize arrays in parallel to avoid single-thread memory bandwidth bottleneck
 #if defined(__APPLE__) && defined(__aarch64__)
         #pragma omp parallel num_threads(threads)
@@ -2331,7 +3564,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         }
 #endif
 
-        FINDHAP_END(initialization_trace);
         report_events.phase("Library initialization", "completed", step);
 
         // Read each step in file order, remapping original haplotype numbers
@@ -2339,12 +3571,35 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         if (exist15) {
             next_prior.finish();
             if (step == 1) skip_prior_headers(library_records);
-            int previous_segment = 0, loaded = 0, total_length = 0, slot = 0;
+            int previous_segment = 0, loaded = 0, slot = 0;
+            int64_t total_length = 0;
+            std::vector<int> prior_starts(size_t(maxseg) + 1);
+            const auto check_prior_geometry = [&](int segment, int chromosome, int start, int length) {
+                const int c = chromosome_slot[segment - 1];
+                if (chromosome != chromosome_labels[c] || start < loc1[c] ||
+                    int64_t(start) + length - 1 > locN[c] || length != len_arr[segment] ||
+                    (prior_starts[segment] != 0 && start != prior_starts[segment])) {
+                    char message[230];
+                    snprintf(message, sizeof(message),
+                             "hap.listpriors step %d segment %d: inconsistent chromosome or segment geometry "
+                             "(chromosome %d, start %d, length %d; expected chromosome %d, within %d-%d, length %d)",
+                             step, segment, chromosome, start, length, chromosome_labels[c],
+                             loc1[c], locN[c], len_arr[segment]);
+                    input_error(message);
+                }
+                prior_starts[segment] = start;
+            };
             auto serial_record = [&](std::string_view record) {
                 int prior_step = prior_field<int>(record, 33, 3);
                 // The reference consumes the end-of-step sentinel and stops here.
-                if (prior_step > step) return false;
+                if (prior_step > step) {
+                    prior_library_validator.separator(record);
+                    return false;
+                }
+                if (prior_step != step)
+                    input_error("hap.listpriors: missing or misplaced next-step separator");
                 int original_hap = prior_field<int>(record, 20, 10);
+                int chromosome = prior_field<int>(record, 30, 3);
                 int prior_segment = prior_field<int>(record, 36, 7);
                 int start = prior_field<int>(record, 43, 8);
                 int prior_length = prior_field<int>(record, 51, 6);
@@ -2352,8 +3607,11 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 if (prior_segment < 1 || prior_segment > maxseg || original_hap < 1 ||
                     original_hap > maxhap || prior_length < 1 || prior_length > maxlen ||
                     start < 1 || start > loci - prior_length + 1 ||
-                    record.size() < 58 + (size_t)prior_length)
+                    record.size() < 58 + (size_t)prior_length || record[57] != ' ')
                     input_error("hap.listpriors dimensions disagree with options/chromosome.data");
+                if (!prior_only_space(record.substr(58 + size_t(prior_length))))
+                    input_error("hap.listpriors: invalid or extra haplotype data");
+                check_prior_geometry(prior_segment, chromosome, start, prior_length);
                 if (prior_segment != previous_segment) {
                     slot = 0;
                     previous_segment = prior_segment;
@@ -2371,6 +3629,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 auto* target = &haplist_arr[IDX3(1, slot, prior_segment, maxlen, maxhap)];
                 if (!prior_hot::decode_digits(record.data() + 58, target, size_t(prior_length)))
                     input_error("invalid haplotype digit in priors");
+                prior_library_validator.data();
                 hapfreq_arr[IDX2(slot, prior_segment, maxhap)] = std::lround(prior_frequency * nprior / 100.0);
                 order_arr[ORDIDX(original_hap, prior_segment, maxhap + 1)] = slot;
                 nhap_arr[(prior_segment - 1) * FINDHAP_NHAP_STRIDE] = std::max(slot, nhap_arr[(prior_segment - 1) * FINDHAP_NHAP_STRIDE]);
@@ -2379,7 +3638,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             };
             struct LibraryItem {
                 std::string_view text;
-                int segment = 0, slot = 0, original = 0, start = 0, length = 0;
+                int segment = 0, slot = 0, original = 0, chromosome = 0, start = 0, length = 0;
             };
             std::vector<LibraryItem> items;
             items.reserve(32768);
@@ -2406,12 +3665,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                         break;
                     }
                     if (row_step > step) {
+                        prior_library_validator.separator(text);
                         finished_library = true;
                         break;
                     }
                     items.push_back({text});
                     auto& row = items.back();
-                    if (!findhap_prior_reader::fixed_integer(text.substr(36, 7), row.segment) ||
+                    if (row_step != step ||
+                        !findhap_prior_reader::fixed_integer(text.substr(36, 7), row.segment) ||
                         row.segment < 1 || row.segment > maxseg) {
                         serial = true;
                         break;
@@ -2424,6 +3685,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     generation[row.segment] = window;
                     row.slot = ++local_slot;
                     if (row.slot > maxhap) { serial = true; break; }
+                    prior_library_validator.data();
                     bytes += text.size();
                 }
                 if (!serial && !items.empty()) {
@@ -2434,11 +3696,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                         const auto text = row.text;
                         double frequency = 0;
                         if (!findhap_prior_reader::fixed_integer(text.substr(20, 10), row.original) ||
+                            !findhap_prior_reader::fixed_integer(text.substr(30, 3), row.chromosome) ||
                             !findhap_prior_reader::fixed_integer(text.substr(43, 8), row.start) ||
                             !findhap_prior_reader::fixed_integer(text.substr(51, 6), row.length) ||
                             !findhap_prior_reader::fixed_percentage(text.substr(0, 10), frequency) ||
                             row.original < 1 || row.original > maxhap || row.length < 1 || row.length > maxlen ||
-                            row.start < 1 || row.start > loci - row.length + 1 || text.size() < 58 + size_t(row.length)) {
+                            row.start < 1 || row.start > loci - row.length + 1 ||
+                            text.size() < 58 + size_t(row.length) || text[57] != ' ' ||
+                            !prior_only_space(text.substr(58 + size_t(row.length)))) {
                             invalid = 1;
                             continue;
                         }
@@ -2462,6 +3727,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     }
                 } else {
                     for (const auto& row : items) {
+                        check_prior_geometry(row.segment, row.chromosome, row.start, row.length);
                         if (row.segment != previous_segment) {
                             previous_segment = row.segment;
                             total_length += row.length;
@@ -2477,12 +3743,50 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             }
             library_records.finish_windows();
             legacy_printf(" %d records read from hap.listpriors (unit 15)\n", loaded);
+            // Exported segments partition each chromosome within a step. An
+            // imported start can override the generated start without changing
+            // its length, so the old sum-of-lengths check misses overlaps and
+            // the corresponding uncovered loci.
+            for (int c = 0; c < chromosome_count; ++c) {
+                int64_t expected_start = loc1[c];
+                for (int s = startseg[c]; s <= stopseg[c]; ++s) {
+                    const int actual_start = startloc[s];
+                    if (actual_start != expected_start) {
+                        const bool overlaps = int64_t(actual_start) < expected_start;
+                        const int64_t first = overlaps ? actual_start : expected_start;
+                        const int64_t last = overlaps ? expected_start - 1 : int64_t(actual_start) - 1;
+                        char message[320];
+                        snprintf(message, sizeof(message),
+                                 "hap.listpriors step %d chromosome %d: segment %d starts at locus %d, "
+                                 "expected %" PRId64 "; %s loci %" PRId64 "-%" PRId64
+                                 ". Regenerate priors with the matching map and settings.",
+                                 step, chromosome_labels[c], s, actual_start, expected_start,
+                                 overlaps ? "overlapping" : "uncovered", first, last);
+                        input_error(message);
+                    }
+                    expected_start += len_arr[s];
+                }
+                if (expected_start != int64_t(locN[c]) + 1) {
+                    char message[280];
+                    snprintf(message, sizeof(message),
+                             "hap.listpriors step %d chromosome %d: segment %d ends at locus %" PRId64
+                             ", expected %d; uncovered loci %" PRId64 "-%d. "
+                             "Regenerate priors with the matching map and settings.",
+                             step, chromosome_labels[c], stopseg[c], expected_start - 1,
+                             locN[c], expected_start, locN[c]);
+                    input_error(message);
+                }
+            }
             if (total_length != loci) input_error("locus counts in chromosome.data and hap.listpriors disagree");
             if (step == 1) skip_prior_headers(assignment_records);
-            loaded = read_prior_assignment_batch<HaplotypeId>(assignment_records, step, maxseg, maxhap, threads,
+            loaded = read_prior_assignment_batch<HaplotypeId>(assignment_records, prior_assignment_validator,
+                step, maxseg, maxhap, threads,
                 [&](int id) { return eqns[nhash(id, 0, ids.get(), maxped2, maxn)]; },
-                [&](int parent, int animal, int ss, int original) {
-                    keephap[KHIDX(parent, animal, ss, maxped)] = order_arr[ORDIDX(original, ss, maxhap + 1)];
+                // During prior loading zero is the unknown assignment. The
+                // freshly cleared mapping also has slot zero at original ID 0.
+                [&](int ss, int original) { return order_arr[ORDIDX(original, ss, maxhap + 1)]; },
+                [&](int parent, int animal, int ss, int slot) {
+                    keephap[KHIDX(parent, animal, ss, maxped)] = slot;
                 });
             legacy_printf(" %d records read from hap.foundpriors (unit 16)\n", loaded);
             if (step < steps) next_prior.start(fp15, fp16, step + 1);
@@ -2544,7 +3848,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
         // ---- Pre-expand genotypes ----
         report_events.phase("Genotype expansion", "started", step);
-        FINDHAP_PHASE(expansion_trace, "expansion", step);
         memset(called.get(), 0, maxped * sizeof(int));
 #ifdef FINDHAP_LOW_MEMORY_PLUS
 #if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_WORKER_REUSE
@@ -2731,15 +4034,15 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 if (chromosome_processing) {
                     // Count while the expanded row is resident, including calls filled
                     // from the previous segment-length stage.
-                    for (int c = chrome1; c <= chromes; ++c) {
-                        const int first = loc1[c - 1], last = locN[c - 1];
+                    for (int c = 0; c < chromosome_count; ++c) {
+                        const int first = loc1[c], last = locN[c];
                         if (first < 1 || first > last) continue;
                         const int64_t before = genfreq[missing];
                         for (int site = first; site <= last; ++site)
                             genfreq[expanded[site - 1]]++;
                         const int64_t missing_calls = genfreq[missing] - before;
                         const int chromosome_loci = last - first + 1;
-                        auto& density = chromosome_high[size_t(c - chrome1) * maxped + nn - 1];
+                        auto& density = chromosome_high[size_t(c) * maxped + nn - 1];
                         if (exist15 || missing_calls <= 0.6 * chromosome_loci) density = 1;
                         else if (missing_calls < 0.95 * chromosome_loci) density = 2;
                     }
@@ -2786,9 +4089,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             memset(keephap.get(), 0, (size_t)2 * maxped * maxseg * sizeof(HaplotypeId));
 #endif
         // ---- End pre-expansion ----
-        FINDHAP_END(expansion_trace);
         report_events.phase("Genotype expansion", "completed", step);
 
+        th_positions16::Context placement16(cache_ngen, cache_eqns_nn.get(), maxseg,
+            std::any_of(&len_arr[1], &len_arr[1]+maxseg, [](int x){return x>128;}));
         for (iter = iter1; iter <= iters; iter++) {
             report_events.emit("iteration_start", step, iter);
             legacy_printf(" Step  %d   Haplotype iteration  %d\n", step, iter);
@@ -2854,14 +4158,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
             // ---- Parallel segment processing ----
             report_events.phase("Population matching", "started", step, iter);
-            FINDHAP_PHASE(population_trace, "population", step, iter);
-#ifdef FINDHAP_LOW_MEMORY_PLUS
-            // In the partitioned workspace, each worker visits a row once per
-            // segment. After the last population iteration there are no more
-            // reads of these rows. Overlapping priors can still observe edits
-            // made by other segments during the current pass.
-            const bool persist_population_edits = iter < iters || !cache_expanded.packed();
-#endif
+            // The reference rereads the input row for each iteration. Keep
+            // conflicts local to the current match. Overlapping prior segments
+            // can still share the dense row during their single update pass.
             for (size_t tile_first = 0; tile_first < (size_t)maxseg;) {
             WorkerFailure population_failure;
 #ifdef FINDHAP_LOW_MEMORY
@@ -2871,11 +4170,8 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #else
             const size_t tile_end = cache_expanded.tile_end(tile_first, threads);
 #endif
-            FINDHAP_PHASE(tile_trace, "population_tile", step, iter, tile_first + 1);
 #ifndef FINDHAP_LOW_MEMORY
-            FINDHAP_PHASE(tile_read_trace, "tile_read", step, iter, tile_first + 1);
             cache_expanded.begin_tile(tile_first, tile_end);
-            FINDHAP_END(tile_read_trace);
             #pragma omp parallel num_threads(threads) firstprivate(switch_val)
 #else
             #pragma omp parallel num_threads(population_threads) firstprivate(switch_val)
@@ -2900,26 +4196,143 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 if (population_failure.failed()) continue;
                 try {
 #ifdef FINDHAP_LOW_MEMORY
-                FINDHAP_PHASE(segment_read_trace, "segment_read", step, iter, seg);
                 population_worker.begin_segment(seg - 1);
-                FINDHAP_END(segment_read_trace);
 #endif
-                FINDHAP_PHASE(segment_trace, "population_segment", step, iter, seg,
-                              chro[seg - 1], len_arr[seg], &nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE]);
+                auto& chosen16=placement16.sites[seg];
+                if(iter==iter1 && !placement16.draw.rows.empty()) {
+                    th_positions16::choose(chosen16,placement16.draw,len_arr[seg],
+                        [&](int r)->const int8_t* {
+#ifdef FINDHAP_LOW_MEMORY
+                            return population_worker.segment(r,segment_scratch.data());
+#else
+                            return cache_expanded.segment(r,seg-1,segment_scratch.data());
+#endif
+                        });
+                }
+                if(iter==iter1 && chosen16.sample && len_arr[seg]>128 && !one_only19(len_arr[seg]))
+                    chosen16.extend(len_arr[seg],six20(len_arr[seg]));
                 // Own this index only during one population segment pass.
                 // Rebuild after pedigree/prior mutations in later iterations.
-                std::unique_ptr<CandidateIndex> candidate_index;
+                if (len_arr[seg] <= 128) {
+                std::unique_ptr<short18_CandidateIndex> candidate_index;
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                turbohap_reporting::StandardIndexTrace index_trace;
+#endif
                 const uint8_t* segment_high = chromosome_processing
-                    ? chromosome_high.data() + size_t(chro[seg - 1] - chrome1) * maxped
+                    ? chromosome_high.data() + size_t(chromosome_slot[seg - 1]) * maxped
                     : high.get();
                 const bool x_segment = uses_x_context(seg);
                 for (n = 1; n <= cache_ngen; n++) {
-                    FINDHAP_COUNT(0);
                     nn = cache_eqns_nn[n - 1];
                     if (nn == 0) continue;
                     if (iter == iter1 && segment_high[nn - 1] != 1) continue;
                     if (iter == 2 && segment_high[nn - 1] == 0) continue;
-                    FINDHAP_COUNT(1);
+                    // short18_listhap<1> starts after all 16 suggestion slots.
+#if FINDHAP_POP_SKIP_UNUSED
+                    if (switch_val == 0)
+#endif
+                    for (int s = 0; s < 16; s++) suggest[s] = 0;
+                    for (pnt = 1; pnt <= 2; pnt++) {
+                        l_pedx[pnt - 1] = ped[IDX2(pnt, nn, 2)];
+                    }
+                    if (sexv[nn - 1] == 'M' && x_segment)
+                        l_pedx[0] = l_pedx[1];
+                    for (pnt = 1; pnt <= 2; pnt++) {
+                        if (l_pedx[pnt - 1] > 0) {
+                            const auto code = listeqn[l_pedx[pnt - 1]] > 0 ? InheritanceCode::unmatched
+                                : pnt == 1 ? InheritanceCode::sire_without_genotype
+                                           : InheritanceCode::dam_without_genotype;
+                            patmat[PMIDX(nn, seg, maxped)].set(pnt - 1, code);
+                            // Inheritance initialisation above also runs when
+                            // the population matcher skips relative suggestions.
+#if FINDHAP_POP_SKIP_UNUSED
+                            if (switch_val == 0)
+#endif
+                            for (j = 1; j <= 2; j++) {
+                                suggest[(pnt - 1) * 8 + (j - 1) * 4] =
+                                    keephap[KHIDX(j, l_pedx[pnt - 1], seg, maxped)];
+                                if (keephap[KHIDX(j, l_pedx[pnt - 1], seg, maxped)] == 0) {
+                                    if (ped[IDX2(j, l_pedx[pnt - 1], 2)] > 0) {
+                                        for (k = 1; k <= 2; k++) {
+                                            suggest[(pnt - 1) * 8 + (j - 1) * 4 + (k - 1) * 2] =
+                                                keephap[KHIDX(k, ped[IDX2(j, l_pedx[pnt - 1], 2)], seg, maxped)];
+                                            if (keephap[KHIDX(k, ped[IDX2(j, l_pedx[pnt - 1], 2)], seg, maxped)] == 0) {
+                                                if (ped[IDX2(k, ped[IDX2(j, l_pedx[pnt - 1], 2)], 2)] > 0) {
+                                                    for (l = 1; l <= 2; l++) {
+                                                        suggest[(pnt - 1) * 8 + (j - 1) * 4 + (k - 1) * 2 + l - 1] =
+                                                            keephap[KHIDX(l, ped[IDX2(k, ped[IDX2(j, l_pedx[pnt - 1], 2)], 2)], seg, maxped)];
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } // end pnt loop
+
+                    length = len_arr[seg];
+#ifdef FINDHAP_LOW_MEMORY
+                    int8_t* working_genotype = population_worker.segment(n - 1, segment_scratch.data());
+#else
+                    int8_t* working_genotype = cache_expanded.segment(n - 1, seg - 1, segment_scratch.data());
+#endif
+                    if (!candidate_index && length >= FINDHAP_POP_INDEX_LENGTH && nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE] >= FINDHAP_POP_INDEX_HAPS) {
+                        candidate_index = std::make_unique<short18_CandidateIndex>(length,
+                            haplist_arr.get() + (size_t)(seg - 1) * maxhap * maxlen,
+                            maxlen, nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE]);
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                        if (report_events.enabled()) candidate_index->report_to(&index_trace);
+#endif
+                    }
+                    if (iter1 != iters && working_genotype != segment_scratch.data()) {
+                        std::memcpy(segment_scratch.data(), working_genotype, length);
+                        working_genotype = segment_scratch.data();
+                    }
+                    if (switch_val == 1) {
+                        short18_listhap<1>(working_genotype,
+                                haplist_arr.get(), hapfreq_arr.get(), order_arr.get(), suggest,
+                                length, maxlen, nhap_arr.get(), maxhap, seg, maxseg, l_found, errate, candidate_index.get());
+                    } else {
+                        short18_listhap<0>(working_genotype,
+                                haplist_arr.get(), hapfreq_arr.get(), order_arr.get(), suggest,
+                                length, maxlen, nhap_arr.get(), maxhap, seg, maxseg, l_found, errate, candidate_index.get());
+                    }
+                    if (switch_val == 0) {
+                        if (!(keephap[KHIDX(1, nn, seg, maxped)] == l_found[1] &&
+                              keephap[KHIDX(2, nn, seg, maxped)] == l_found[0])) {
+                            keephap[KHIDX(1, nn, seg, maxped)] = l_found[0];
+                            keephap[KHIDX(2, nn, seg, maxped)] = l_found[1];
+#ifdef FINDHAP_DEBUG
+                            if (seg == 1) {
+                                FILE* fp = fopen("cpp_keephap.txt", "a");
+                                if (fp) {
+                                    fprintf(fp, " n= %d  keephap1= %d  keephap2= %d\n", n, l_found[0], l_found[1]);
+                                    fclose(fp);
+                                }
+                            }
+#endif
+                        }
+                    }
+                } // end n loop
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                report_events.standard_index_fallback(index_trace, short18_ActiveOrderedLookup::max_positions,
+                                                       "population", step, iter, chro[seg - 1], seg);
+#endif
+                } else {
+                std::unique_ptr<CandidateIndex> candidate_index;
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                turbohap_reporting::StandardIndexTrace index_trace;
+#endif
+                const uint8_t* segment_high = chromosome_processing
+                    ? chromosome_high.data() + size_t(chromosome_slot[seg - 1]) * maxped
+                    : high.get();
+                const bool x_segment = uses_x_context(seg);
+                for (n = 1; n <= cache_ngen; n++) {
+                    nn = cache_eqns_nn[n - 1];
+                    if (nn == 0) continue;
+                    if (iter == iter1 && segment_high[nn - 1] != 1) continue;
+                    if (iter == 2 && segment_high[nn - 1] == 0) continue;
                     // listhap<1> starts after all 16 suggestion slots.
 #if FINDHAP_POP_SKIP_UNUSED
                     if (switch_val == 0)
@@ -2970,31 +4383,31 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #else
                     int8_t* working_genotype = cache_expanded.segment(n - 1, seg - 1, segment_scratch.data());
 #endif
-                    if (!candidate_index && length >= FINDHAP_POP_INDEX_LENGTH && nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE] >= FINDHAP_POP_INDEX_HAPS)
+                    if (!candidate_index && length >= FINDHAP_POP_INDEX_LENGTH && nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE] >= FINDHAP_POP_INDEX_HAPS) {
                         candidate_index = std::make_unique<CandidateIndex>(length,
                             haplist_arr.get() + (size_t)(seg - 1) * maxhap * maxlen,
-                            maxlen, nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE]);
-                    bool genotype_changed;
+                            maxlen, nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE],
+                            chosen16.sample ? chosen16.sites.data() : nullptr,
+                            chosen16.sample && !one_only19(length) ? chosen16.second.data() : nullptr,
+                            chosen16.more_count ? chosen16.later.data() : nullptr);
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                        if (report_events.enabled()) candidate_index->report_to(&index_trace);
+#endif
+                    }
+                    if (iter1 != iters && working_genotype != segment_scratch.data()) {
+                        std::memcpy(segment_scratch.data(), working_genotype, length);
+                        working_genotype = segment_scratch.data();
+                    }
                     if (switch_val == 1) {
-                        genotype_changed = listhap<1>(working_genotype,
+                        listhap<1>(working_genotype,
                                 haplist_arr.get(), hapfreq_arr.get(), order_arr.get(), suggest,
                                 length, maxlen, nhap_arr.get(), maxhap, seg, maxseg, l_found, errate, candidate_index.get());
                     } else {
-                        genotype_changed = listhap<0>(working_genotype,
+                        listhap<0>(working_genotype,
                                 haplist_arr.get(), hapfreq_arr.get(), order_arr.get(), suggest,
                                 length, maxlen, nhap_arr.get(), maxhap, seg, maxseg, l_found, errate, candidate_index.get());
                     }
                     if (switch_val == 0) {
-                        if (genotype_changed) {
-#ifdef FINDHAP_LOW_MEMORY
-#ifdef FINDHAP_LOW_MEMORY_PLUS
-                            if (persist_population_edits)
-#endif
-                            population_worker.save_segment(n - 1, working_genotype);
-#else
-                            cache_expanded.save_segment(n - 1, seg - 1, working_genotype);
-#endif
-                        }
                         if (!(keephap[KHIDX(1, nn, seg, maxped)] == l_found[1] &&
                               keephap[KHIDX(2, nn, seg, maxped)] == l_found[0])) {
                             keephap[KHIDX(1, nn, seg, maxped)] = l_found[0];
@@ -3011,9 +4424,12 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                         }
                     }
                 } // end n loop
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                report_events.standard_index_fallback(index_trace, ActiveOrderedLookup::max_positions,
+                                                       "population", step, iter, chro[seg - 1], seg);
+#endif
+                }
 #ifdef FINDHAP_LOW_MEMORY
-                FINDHAP_END(segment_trace);
-                FINDHAP_PHASE(segment_write_trace, "segment_write", step, iter, seg);
                 population_worker.end_segment();
 #endif
                 } catch (...) {
@@ -3025,14 +4441,12 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #ifdef FINDHAP_LOW_MEMORY
             cache_expanded.finish_population_workers(population_workers);
 #else
-            FINDHAP_PHASE(tile_write_trace, "tile_write", step, iter, tile_first + 1);
             cache_expanded.end_tile(tile_end);
-            FINDHAP_END(tile_write_trace);
 #endif
             tile_first = tile_end;
             }
             cache_expanded.finish_population();
-            FINDHAP_END(population_trace);
+
             report_events.phase("Population matching", "completed", step, iter);
 
             // ---- Allele frequency report ----
@@ -3132,8 +4546,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
             if (switch_val == 1) continue;
             report_events.phase("Pedigree matching", "started", step, iter);
-            FINDHAP_PHASE(pedigree_trace, "pedigree", step, iter);
-            FINDHAP_PHASE(pedigree_dams_trace, "pedigree_dams", step, iter);
             memset(suggest, 0, sizeof(suggest));
 
             // ===================================================================
@@ -3172,6 +4584,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                                 const int length = len_arr[current];
                                 reconstructed.resize(length);
                                 std::unique_ptr<CandidateIndex> candidate_index;
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                                turbohap_reporting::StandardIndexTrace index_trace;
+#endif
                                 for (int animal : rematch_animals) {
                                     const int known = pedigree_rematch::reconstruct<true>(
                                         reconstructed.data(), length, snapshot_animal(animal), untyped_snapshot_rows,
@@ -3180,10 +4595,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                                     if (known == 0) continue;
                                     if (!candidate_index && length >= FINDHAP_POP_INDEX_LENGTH) {
                                         const int count = nhap_arr[(current - 1) * FINDHAP_NHAP_STRIDE];
-                                        if (count >= FINDHAP_POP_INDEX_HAPS)
+                                        if (count >= FINDHAP_POP_INDEX_HAPS) {
                                             candidate_index = std::make_unique<CandidateIndex>(length,
                                                 haplist_arr.get() + size_t(current - 1) * maxhap * maxlen,
                                                 maxlen, count);
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                                            if (report_events.enabled()) candidate_index->report_to(&index_trace);
+#endif
+                                        }
                                     }
                                     int local_found[2] = {};
                                     listhap<0>(reconstructed.data(), haplist_arr.get(), hapfreq_arr.get(),
@@ -3195,6 +4614,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                                         keephap[KHIDX(2, animal, current, maxped)] = local_found[1];
                                     }
                                 }
+#if FINDHAP_USE_ORDERED && !defined(FINDHAP_LOW_MEMORY)
+                                report_events.standard_index_fallback(index_trace, ActiveOrderedLookup::max_positions,
+                                    "pedigree_rematch", step, iter, chro[current - 1], current);
+#endif
                             } catch (...) {
                                 rematch_failure.capture();
                             }
@@ -3273,20 +4696,18 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
             }
 
-            FINDHAP_END(pedigree_dams_trace);
-            FINDHAP_PHASE(pedigree_main_trace, "pedigree_main", step, iter);
             // Each chromosome owns disjoint segment/genotype/frequency state.
             // Preserve animal order within it, including parent mutations and
             // adjacent-segment orientation. Final-pass batches emit records in
             // the original animal/segment order; the fallback keeps that traversal.
             const bool final_pedigree = iter == iters && step == steps;
             const bool scoped_final = chromosome_processing && final_pedigree &&
-                FINDHAP_PEDIGREE_CHROMOSOMES && chromes - chrome1 + 1 >= threads;
+                FINDHAP_PEDIGREE_CHROMOSOMES && chromosome_count >= threads;
             const bool ordered_final = !scoped_final && FINDHAP_PEDIGREE_ORDERED_FINAL && final_pedigree &&
-                FINDHAP_PEDIGREE_CHROMOSOMES && chromes - chrome1 + 1 >= threads &&
+                FINDHAP_PEDIGREE_CHROMOSOMES && chromosome_count >= threads &&
                 (exist15 ? prior_hot::SparseCrossoverBatch::capacity(size_t(maxseg)) : findhap::OrderedCrossoverBatch::capacity(size_t(maxseg))) > 0;
             const bool chromosome_pass = FINDHAP_PEDIGREE_CHROMOSOMES &&
-                chromes - chrome1 + 1 >= threads && (!final_pedigree || ordered_final || scoped_final);
+                chromosome_count >= threads && (!final_pedigree || ordered_final || scoped_final);
             constexpr size_t half_crossover_budget = FINDHAP_CROSSOVER_BATCH_BYTES / 2;
             const bool overlap_crossovers = FINDHAP_OVERLAP_CROSSOVERS && ordered_final &&
                 !chromosome_processing && threads > 1 &&
@@ -3332,19 +4753,19 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 // These operations sit inside millions of animal/segment
                 // visits. Outlining the lambdas hides loop-invariant state
                 // and proved substantially slower in the qualification study.
+                auto segment_parents = [&](bool male_x) __attribute__((always_inline)) {
+                    const int dam = ped[IDX2(2, i, 2)];
+                    return std::array<int, 2>{male_x ? dam : ped[IDX2(1, i, 2)], dam};
+                };
                 auto process_segment = [&](int seg, bool independent) __attribute__((always_inline)) {
                     const bool male_x = sexv[i - 1] == 'M' && uses_x_context(seg);
                     if (iter == iters && step == steps) num_cross[seg - 1] = 0;
                     int l_match[2][2] = {{0,0},{0,0}};
                     int l_matches = 0;
-                    int l_pedx[2], l_found[2], l_pnthap[2];
+                    int l_found[2], l_pnthap[2];
                     int l_cross[2], l_where[2][2];
 
-                    for (pnt = 1; pnt <= 2; pnt++) {
-                        l_pedx[pnt - 1] = ped[IDX2(pnt, i, 2)];
-                    }
-                    if (male_x)
-                        l_pedx[0] = l_pedx[1];
+                    const auto l_pedx = segment_parents(male_x);
 
                     for (j = 1; j <= 2; j++) {
                         l_found[j - 1] = keephap[KHIDX(j, i, seg, maxped)];
@@ -3435,15 +4856,27 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                                                 if (num_cross[seg - 1] <= 10) { // legacy 80-byte, ten-record slot
                                                     char* destination = &cross_buf[(num_cross[seg - 1] - 1) * 80 + ((size_t)seg - 1) * 800];
                                                     const int reported_segment = chromosome_processing
-                                                        ? seg - startseg[chro[seg - 1] - 1] + 1 : seg;
+                                                        ? seg - startseg[chromosome_slot[seg - 1]] + 1 : seg;
+                                                    const int parent_id = animkey[ped[IDX2(pnt, i, 2)]];
+                                                    const int first = l_where[0][grdpnt - 1], last = l_where[1][grdpnt - 1];
+                                                    const int first_hap = l_pnthap[grdpnt - 1], second_hap = l_pnthap[2 - grdpnt];
+                                                    if (check_crossover_width) {
+                                                        try {
+                                                            turbohap_output::require_crossover_fields(animkey[i], parent_id,
+                                                                reported_segment, first, last, l_found[j - 1], first_hap, second_hap);
+                                                        } catch (...) {
+                                                            --num_cross[seg - 1];
+                                                            crossover_failure.capture();
+                                                            continue;
+                                                        }
+                                                    }
 #if FINDHAP_CROSSOVER_FORMAT
                                                     turbohap_output::crossover_line(destination,
 #else
                                                     snprintf(destination, 80, "%9d%9d%7d%7d%7d%7d%7d%7d",
 #endif
-                                                         animkey[i], animkey[ped[IDX2(pnt, i, 2)]],
-                                                         reported_segment, l_where[0][grdpnt - 1], l_where[1][grdpnt - 1],
-                                                         l_found[j - 1], l_pnthap[grdpnt - 1], l_pnthap[2 - grdpnt]);
+                                                        animkey[i], parent_id, reported_segment, first, last,
+                                                        l_found[j - 1], first_hap, second_hap);
                                                 }
                                             }
                                             if (l_match[j - 1][pnt - 1] == 0)
@@ -3627,56 +5060,79 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     }
                 };
                 auto orient_chromosome = [&](int seg, int segs) __attribute__((always_inline)) {
-                    int segfirst = 0, seglast = 0, hapswap = 0;
-                    for (j = seg; j <= seg + segs - 1; j++) {
-                        if (patmat[PMIDX(i, j, maxped)].get(0) == InheritanceCode::ambiguous) {
-                            if (segfirst == 0) { segfirst = j; seglast = j; }
-                            if (j == seglast + 1) seglast = j;
-                        }
-                    }
-                    if (segfirst == 0) return;
-                    // Neighbor segment consistency check
-                    int orientation[2];
-                    for (pnt = 1; pnt <= 2; pnt++) {
-                        const auto preceding = segfirst > seg
-                            ? patmat[PMIDX(i, segfirst - 1, maxped)].get(pnt - 1) : InheritanceCode::no_parent;
-                        const auto following = seglast < seg + segs - 1
-                            ? patmat[PMIDX(i, seglast + 1, maxped)].get(pnt - 1) : InheritanceCode::no_parent;
-                        orientation[pnt - 1] = findhap::inheritance::orientation(preceding, following);
-                    }
-                    // Switch heterozygotes
-                    for (j = segfirst; j <= seglast; j++) {
-                        hapswap = 0;
-                        for (pnt = 1; pnt <= 2; pnt++) {
-                            const int parent_haplotype = orientation[pnt - 1];
-                            if (parent_haplotype == 0) continue;
-                            if (keephap[KHIDX(3 - pnt, i, j, maxped)] ==
-                                keephap[KHIDX(parent_haplotype, ped[IDX2(pnt, i, 2)], j, maxped)])
-                                hapswap = 1;
-                            break;
-                        }
-                        if (hapswap == 1) {
-                            hold = keephap[KHIDX(2, i, j, maxped)];
-                            keephap[KHIDX(2, i, j, maxped)] = keephap[KHIDX(1, i, j, maxped)];
-                            keephap[KHIDX(1, i, j, maxped)] = hold;
-                        }
-                        for (pnt = 1; pnt <= 2; pnt++) {
-                            if (keephap[KHIDX(pnt, i, j, maxped)] ==
-                                keephap[KHIDX(1, ped[IDX2(pnt, i, 2)], j, maxped)]) {
-                                patmat[PMIDX(i, j, maxped)].set(pnt - 1, InheritanceCode::resolved_first);
-                            } else {
-                                patmat[PMIDX(i, j, maxped)].set(pnt - 1, InheritanceCode::resolved_second);
+                    const int last_segment = seg + segs - 1;
+                    // The legacy pass resolves only the first contiguous run.
+                    // Corrected male X ordering must also visit later runs
+                    // separated by a segment that already has an assignment.
+                    const bool resolve_all_runs = findhap::progeny::fix_x_orientation &&
+                        sexv[i - 1] == 'M' && chro[seg - 1] == XChrom;
+                    int search_from = seg;
+                    for (;;) {
+                        int segfirst = 0, seglast = 0;
+                        int next_run = last_segment + 1;
+                        for (j = search_from; j <= last_segment; j++) {
+                            if (patmat[PMIDX(i, j, maxped)].get(0) == InheritanceCode::ambiguous) {
+                                if (segfirst == 0) { segfirst = j; seglast = j; }
+                                else if (j == seglast + 1) seglast = j;
+                                else if (resolve_all_runs) { next_run = j; break; }
                             }
                         }
+                        if (segfirst == 0) return;
+                        // Neighbor segment consistency check
+                        int orientation[2];
+                        for (pnt = 1; pnt <= 2; pnt++) {
+                            const auto preceding = segfirst > seg
+                                ? patmat[PMIDX(i, segfirst - 1, maxped)].get(pnt - 1) : InheritanceCode::no_parent;
+                            const auto following = seglast < last_segment
+                                ? patmat[PMIDX(i, seglast + 1, maxped)].get(pnt - 1) : InheritanceCode::no_parent;
+                            orientation[pnt - 1] = findhap::inheritance::orientation(preceding, following);
+                        }
+                        // Switch heterozygotes
+                        for (j = segfirst; j <= seglast; j++) {
+                            // FindHap v3 returns to the recorded sire and dam here.
+                            // Only the opt-in policy reuses the male X matching parents.
+                            const auto parents = segment_parents(findhap::progeny::fix_x_orientation &&
+                                                                 sexv[i - 1] == 'M' && uses_x_context(j));
+                            // A missing sire cannot match. Never index animal zero, which
+                            // would read before the array or alias a different segment.
+                            const auto matches_parent = [&](int copy, int parent, int parent_copy) {
+                                assert(parent >= 0 && parent <= maxped);
+                                if (parent == 0) return false;
+                                return keephap[KHIDX(copy, i, j, maxped)] ==
+                                       keephap[KHIDX(parent_copy, parent, j, maxped)];
+                            };
+                            int hapswap = 0;
+                            for (pnt = 1; pnt <= 2; pnt++) {
+                                const int parent_haplotype = orientation[pnt - 1];
+                                if (parent_haplotype == 0) continue;
+                                if (matches_parent(3 - pnt, parents[pnt - 1], parent_haplotype))
+                                    hapswap = 1;
+                                break;
+                            }
+                            if (hapswap == 1) {
+                                hold = keephap[KHIDX(2, i, j, maxped)];
+                                keephap[KHIDX(2, i, j, maxped)] = keephap[KHIDX(1, i, j, maxped)];
+                                keephap[KHIDX(1, i, j, maxped)] = hold;
+                            }
+                            for (pnt = 1; pnt <= 2; pnt++) {
+                                if (matches_parent(pnt, parents[pnt - 1], 1)) {
+                                    patmat[PMIDX(i, j, maxped)].set(pnt - 1, InheritanceCode::resolved_first);
+                                } else {
+                                    patmat[PMIDX(i, j, maxped)].set(pnt - 1, InheritanceCode::resolved_second);
+                                }
+                            }
+                        }
+                        if (!resolve_all_runs || next_run > last_segment) return;
+                        search_from = next_run;
                     }
                 };
                 if (scoped_final) {
                     // Separate chromosome files need order only within each chromosome.
                     // Preserve the full animal/segment traversal without global batch barriers.
                     #pragma omp for schedule(dynamic, 1)
-                    for (int chromosome = chrome1; chromosome <= chromes; ++chromosome) {
+                    for (int chromosome = 0; chromosome < chromosome_count; ++chromosome) {
                         try {
-                            FILE* destination = chromosome_results[chromosome - chrome1].crossovers;
+                            FILE* destination = chromosome_results[chromosome].crossovers;
                             if (!destination) continue;
                             char* buffer = scoped_crossover_buffers.data() + size_t(omp_get_thread_num()) * scoped_crossover_bytes;
                             size_t used = 0;
@@ -3685,7 +5141,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                                     throw std::runtime_error("cannot write chromosome crossovers");
                                 used = 0;
                             };
-                            const int first = startseg[chromosome - 1], last = stopseg[chromosome - 1];
+                            const int first = startseg[chromosome], last = stopseg[chromosome];
                             for (i = 1; i <= maxped; ++i) {
                                 for (int segment = first; segment <= last; ++segment) {
                                     process_segment(segment, true);
@@ -3714,11 +5170,11 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                         const int end = std::min(maxped + 1, begin + batch_rows);
                         auto& batch = *crossover_batches[slot];
                         #pragma omp for schedule(dynamic, 1)
-                        for (int chromosome = chrome1; chromosome <= chromes; ++chromosome) {
+                        for (int chromosome = 0; chromosome < chromosome_count; ++chromosome) {
                             if (crossover_failure.failed()) continue;
                             try {
-                                const int first = startseg[chromosome - 1];
-                                const int last = stopseg[chromosome - 1];
+                                const int first = startseg[chromosome];
+                                const int last = stopseg[chromosome];
                                 for (i = begin; i < end; ++i) {
                                     for (int segment = first; segment <= last; ++segment) {
                                         process_segment(segment, true);
@@ -3759,9 +5215,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 } else if (chromosome_pass) {
                     // One scheduling operation per chromosome, not per animal.
                     #pragma omp for schedule(dynamic, 1)
-                    for (int chromosome = chrome1; chromosome <= chromes; ++chromosome) {
-                        const int first = startseg[chromosome - 1];
-                        const int last = stopseg[chromosome - 1];
+                    for (int chromosome = 0; chromosome < chromosome_count; ++chromosome) {
+                        const int first = startseg[chromosome];
+                        const int last = stopseg[chromosome];
                         for (i = 1; i <= maxped; ++i) {
                             for (int segment = first; segment <= last; ++segment)
                                 process_segment(segment, true);
@@ -3831,8 +5287,8 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
                         // Resolve ambiguous parental assignments across adjacent segments.
                         seg = 1;
-                        for (chrome = chrome1; chrome <= chromes; chrome++) {
-                            segs = 1 + (locN[chrome - 1] - loc1[chrome - 1]) / maxlen;
+                        for (int c = 0; c < chromosome_count; ++c) {
+                            segs = segments_in(c, maxlen);
                             orient_chromosome(seg, segs);
                             seg += segs;
                         }
@@ -3859,13 +5315,11 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             crossover_failure.rethrow("crossover output");
             // The legacy progeny stage observes this shared loop endpoint.
             if (chromosome_pass) seg = maxseg + 1;
-            FINDHAP_END(pedigree_main_trace);
 #if FINDHAP_PEDIGREE_PLACEMENT
             if (!pedigree_team.empty())
                 findhap::pedigree_placement::report(pedigree_team, pedigree_cores, step, iter, maxseg,
                                                    pedigree_pinned, pedigree_cuts);
 #endif
-            FINDHAP_PHASE(pedigree_progeny_trace, "pedigree_progeny", step, iter);
 
             // Process progeny by parent
             nhigh = 0;
@@ -3882,7 +5336,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             // A configured X can only be the last mapped chromosome. When
             // X is absent, the legacy Xseg sentinel can be a real segment index.
             const int after_last_segment = maxseg + 1;
-            const int first_x_progeny_segment = XChrom == chromes ? Xseg : after_last_segment;
+            const int first_x_progeny_segment = XChrom == last_chromosome_label ? Xseg : after_last_segment;
 #if FINDHAP_PROGENY_SEGMENT_OWNED
             // All dependencies in this stage remain within one segment. Each
             // worker keeps the original parent/offspring traversal while owning
@@ -3902,7 +5356,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 for (int owned_segment=1;owned_segment<=maxseg;++owned_segment) {
                     const int seg=owned_segment;
                     const bool maternal_evidence = chromosome_processing && !fix_x_progeny
-                        ? local_legacy_maternal[chro[seg - 1] - chrome1] != 0 : seg >= maternal_evidence_start;
+                        ? local_legacy_maternal[chromosome_slot[seg - 1]] != 0 : seg >= maternal_evidence_start;
                     const bool x_segment = uses_x_context(seg);
                     for (int parent : progeny_parents) {
                         i=parent;
@@ -3973,7 +5427,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                             #pragma omp for
                             for (seg = 1; seg <= maxseg; seg++) {
                                 const bool maternal_evidence = chromosome_processing && !fix_x_progeny
-                                    ? sexv[i - 1] == 'M' && local_legacy_maternal[chro[seg - 1] - chrome1] != 0
+                                    ? sexv[i - 1] == 'M' && local_legacy_maternal[chromosome_slot[seg - 1]] != 0
                                     : seg >= maternal_evidence_start;
                                 const int l_pedx[2] = {maternal_evidence ? dam : sire, dam};
                                 int l_mosthap[4] = {0}, l_mosthaps[4] = {0};
@@ -4049,6 +5503,20 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         // ===================================================================
         // OUTPUT PHASE (step == steps only)
         // ===================================================================
+        // A single-step run can emit inferred ancestor assignments during
+        // result output. Write the library headers before any assignments.
+        if (listout != 0 && step == 1) {
+            const auto write_library_headers = [&](FILE* library, FILE* assignments) {
+                fprintf(library, "%31s%3d %s\n", "", steps, "steps");
+                fputs("  hap_freq  tot_freq    hap_# chro step seg   locus  lngth  haplotypes\n", library);
+                fprintf(assignments, "%10s%3d %s\n", "", steps, "steps");
+                fputs("  animal  pnt step segments haplotypes\n", assignments);
+            };
+            if (chromosome_processing) {
+                for (const auto& result : chromosome_results)
+                    if (result.library) write_library_headers(result.library, result.assignments);
+            } else write_library_headers(fp25, fp26);
+        }
 #if FINDHAP_PARALLEL_ASSIGNMENT_COUNTS
         std::vector<uint8_t> count_assignment(nped);
         for (int animal = 1; animal <= nped; ++animal)
@@ -4058,7 +5526,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #ifdef FINDHAP_LOW_MEMORY_PLUS
             cache_expanded.release_expanded_file();
 #endif
-            FINDHAP_PHASE(output_trace, "output", step);
             legacy_printf("\n");
             const auto write_quality_headers = [](const ResultFiles& result, int x_segment) {
                 fprintf(result.reference, "%12d  high-density genotypes in reference\n", result.reference_count);
@@ -4069,16 +5536,16 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             if (chromosome_processing) {
                 chromosome_retained.resize(checked_array_count<uint8_t>(
                     "chromosome output eligibility", maxped, chromosome_count));
-                for (int c = chrome1; c <= chromes; ++c) {
-                    auto& result = chromosome_results[c - chrome1];
+                for (int c = 0; c < chromosome_count; ++c) {
+                    auto& result = chromosome_results[c];
                     if (!result.quality) continue;
-                    const int markers = locN[c - 1] - loc1[c - 1] + 1;
+                    const int markers = locN[c] - loc1[c] + 1;
                     int references = 0;
                     for (int animal = 0; animal < nped; ++animal)
-                        if (chromosome_called[size_t(animal) * chromosome_count + c - chrome1] > 0.4f * markers)
+                        if (chromosome_called[size_t(animal) * chromosome_count + c] > 0.4f * markers)
                             ++references;
                     result.reference_count = std::max(prior_high1, references);
-                    write_quality_headers(result, c == XChrom ? 1 : markers);
+                    write_quality_headers(result, chromosome_labels[c] == XChrom ? 1 : markers);
                 }
             } else {
                 high1 = std::max(high1, nhigh);
@@ -4146,12 +5613,15 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             std::vector<turbohap_output::ChromosomeDenseLayout> dense_layout(chromosome_processing ? chromosome_count : 0);
             if (chromosome_processing) {
                 size_t go = 0, ho = 0;
-                for (int c = chrome1; c <= chromes; ++c) {
-                    const auto& result = chromosome_results[c - chrome1];
+                for (int c = 0; c < chromosome_count; ++c) {
+                    const auto& result = chromosome_results[c];
                     if (!result.quality) continue;
-                    const size_t markers = locN[c - 1] - loc1[c - 1] + 1;
-                    dense_layout[c - chrome1] = {result.genotypes, result.haplotypes, go, ho,
-                                                 markers + 32, 2 * markers + 32};
+                    const size_t markers = locN[c] - loc1[c] + 1;
+                    // hapout=2 opens an intentionally empty legacy file. Only
+                    // hapout=1 allocates and fills the corresponding buffer.
+                    FILE* haplotype_output = hapout == 1 ? result.haplotypes : nullptr;
+                    dense_layout[c] = {result.genotypes, haplotype_output, go, ho,
+                                       markers + 32, 2 * markers + 32};
                     go += output_chunk_size * (markers + 32);
                     ho += output_chunk_size * (2 * markers + 32);
                 }
@@ -4161,13 +5631,13 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             // contribute more allele pairs than the denominator used for this score.
             bool ancestor_coverage_bounded = true;
             int64_t covered_positions = 0;
-            for (int c = chrome1; c <= chromes; ++c) {
+            for (int c = 0; c < chromosome_count; ++c) {
                 int64_t covered_chr = 0;
-                for (int ss = startseg[c - 1]; ss <= stopseg[c - 1]; ++ss)
+                for (int ss = startseg[c]; ss <= stopseg[c]; ++ss)
                     covered_chr += std::max(0, len_arr[ss]);
                 covered_positions += covered_chr;
-                if (chromosome_processing && locN[c - 1] &&
-                    covered_chr > int64_t(locN[c - 1]) - loc1[c - 1] + 1)
+                if (chromosome_processing &&
+                    covered_chr > int64_t(locN[c]) - loc1[c] + 1)
                     ancestor_coverage_bounded = false;
             }
             if (!chromosome_processing && covered_positions > loci) ancestor_coverage_bounded = false;
@@ -4213,18 +5683,18 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #if FINDHAP_INHERIT_RECORD_OUTPUT && FINDHAP_BUFFER_INHERIT
                     char* end = payload;
                     end = turbohap_output::append_integer(end, animkey[animal], 10);
-                    end = turbohap_output::append_integer(end, c, 4);
+                    end = turbohap_output::append_integer(end, chromosome_labels[c], 4);
                     end = turbohap_output::append_integer(end, parent, 2);
                     *end++ = ' ';
                     *end++ = ' ';
                     size_t bytes = static_cast<size_t>(end - payload);
 #else
-                    fprintf(output, "%10d%4d%2d  ", animkey[animal], c, parent);
+                    fprintf(output, "%10d%4d%2d  ", animkey[animal], chromosome_labels[c], parent);
 #if FINDHAP_BUFFER_INHERIT
                     size_t bytes = 0;
 #endif
 #endif
-                    for (int s = startseg[c - 1]; s <= stopseg[c - 1]; ++s) {
+                    for (int s = startseg[c]; s <= stopseg[c]; ++s) {
                         const auto code = patmat[PMIDX(animal, s, maxped)].get(parent - 1);
                         const auto& text = findhap::inheritance::definition(code).text;
 #if FINDHAP_BUFFER_INHERIT
@@ -4258,7 +5728,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 
             // Reuse one team and its reduction arrays across all output batches.
             #pragma omp parallel private(ii, i, imputed, seg, pnt, loc, locus, corr2, \
-                usable, chrome, n, l, m, k) \
+                usable, n, l, m, k) \
                 reduction(+: nmale, ndrop, nadd, n13a, p_missall[:loci], p_missadd[:loci], genfreq[:10]) \
                 num_threads(output_threads)
             {
@@ -4269,7 +5739,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     int* scoped_mask = chromosome_processing ? scoped_usable.data() + slot_start * chromosome_count : nullptr;
                     char* batch_geno = genout > 0 ? chunk_buffer_geno.get() + slot_start * geno_record_bytes : nullptr;
                     char* batch_hap = hapout == 1 ? chunk_buffer_hap.get() + slot_start * hap_record_bytes : nullptr;
-                    FINDHAP_PHASE(reconstruction_trace, "output_reconstruction", step, 0, 0, chunk_start);
 #ifdef FINDHAP_LOW_MEMORY_PLUS
                     // Prepare immutable raw bytes before workers format this
                     // output batch. Disk reads can be sorted independently of
@@ -4329,24 +5798,22 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                             const bool genotyped = listeqn[i] > 0;
                             const bool allowed = genotyped || (damout >= 1 && sexv[i - 1] == 'F') ||
                                                  (damout == 2 && sexv[i - 1] == 'M');
-                            for (int c = chrome1; c <= chromes; ++c) {
-                                const int column = c - chrome1;
-                                const auto& result = chromosome_results[column];
+                            for (int c = 0; c < chromosome_count; ++c) {
+                                const auto& result = chromosome_results[c];
                                 if (!result.quality) continue;
-                                const size_t animal_offset = size_t(column) * maxped + i - 1;
-                                const int observed = chromosome_called[size_t(i - 1) * chromosome_count + column];
-                                int filled = resolved_alleles(startseg[c - 1], stopseg[c - 1]) / 2;
+                                const size_t animal_offset = size_t(c) * maxped + i - 1;
+                                const int observed = chromosome_called[size_t(i - 1) * chromosome_count + c];
+                                int filled = resolved_alleles(startseg[c], stopseg[c]) / 2;
                                 if (genotyped && chromosome_high[animal_offset] == 1)
                                     filled = std::max(filled, observed);
-                                const int markers = locN[c - 1] - loc1[c - 1] + 1;
-                                const int64_t physical_length = int64_t(locateN[c - 1]) - locate1[c - 1] + 1;
+                                const int markers = locN[c] - loc1[c] + 1;
                                 const float score = estimate_output_quality(observed, filled, result.reference_count,
-                                                                           gprog[i], physical_length, markers);
+                                                                           gprog[i], physical_lengths[c], markers);
                                 const bool reported = allowed && score > 0.84f * 0.84f;
-                                chromosome_quality[size_t(chunk_idx) * chromosome_count + column] =
+                                chromosome_quality[size_t(chunk_idx) * chromosome_count + c] =
                                     {observed, filled, score, reported};
                                 chromosome_retained[animal_offset] = reported;
-                                scoped_mask[size_t(column) * output_chunk_size + chunk_idx] = reported;
+                                scoped_mask[size_t(c) * output_chunk_size + chunk_idx] = reported;
                                 usable |= reported;
                             }
                         } else {
@@ -4478,15 +5945,15 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                             };
                             if (chromosome_processing) {
                                 const auto* quality = chromosome_quality.data() + size_t(chunk_idx) * chromosome_count;
-                                for (int c = chrome1; c <= chromes; ++c) {
-                                    if (!quality[c - chrome1].reported) continue;
-                                    const auto& layout = dense_layout[c - chrome1];
+                                for (int c = 0; c < chromosome_count; ++c) {
+                                    if (!quality[c].reported) continue;
+                                    const auto& layout = dense_layout[c];
                                     char* record = batch_geno ? batch_geno + layout.genotype_offset + size_t(chunk_idx) * layout.genotype_width : nullptr;
                                     if (record) {
-                                        snprintf(record, 32, "%10d%10d%10d ", animkey[i], chip_arr[i - 1], locN[c - 1] - loc1[c - 1] + 1);
+                                        snprintf(record, 32, "%10d%10d%10d ", animkey[i], chip_arr[i - 1], locN[c] - loc1[c] + 1);
                                         record[layout.genotype_width - 1] = '\n';
                                     }
-                                    encode_genotypes(loc1[c - 1], locN[c - 1], record, loc1[c - 1]);
+                                    encode_genotypes(loc1[c], locN[c], record, loc1[c]);
                                 }
                             } else encode_genotypes(1, loci, geno_record, 1);
                         }
@@ -4499,13 +5966,13 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                             m = 0;
                             for (seg = 1; seg <= maxseg; seg++) {
                                 if (chromosome_processing) {
-                                    const int c = chro[seg - 1], column = c - chrome1;
-                                    if (!chromosome_quality[size_t(chunk_idx) * chromosome_count + column].reported) continue;
-                                    const auto& layout = dense_layout[column];
+                                    const int c = chromosome_slot[seg - 1];
+                                    if (!chromosome_quality[size_t(chunk_idx) * chromosome_count + c].reported) continue;
+                                    const auto& layout = dense_layout[c];
                                     hap_record = batch_hap + layout.haplotype_offset + size_t(chunk_idx) * layout.haplotype_width;
-                                    m = 2 * (startloc[seg] - loc1[c - 1]);
-                                    if (seg == startseg[c - 1]) {
-                                        snprintf(hap_record, 32, "%10d%10d%10d ", animkey[i], 1, locN[c - 1] - loc1[c - 1] + 1);
+                                    m = 2 * (startloc[seg] - loc1[c]);
+                                    if (seg == startseg[c]) {
+                                        snprintf(hap_record, 32, "%10d%10d%10d ", animkey[i], 1, locN[c] - loc1[c] + 1);
                                         hap_record[layout.haplotype_width - 1] = '\n';
                                     }
                                 }
@@ -4547,19 +6014,18 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                             }
                         }
                     } // end parallel for
-                    FINDHAP_END(reconstruction_trace);
 
                     if (chromosome_processing) {
                         #pragma omp for schedule(dynamic, 1)
-                        for (int c = chrome1; c <= chromes; ++c) {
+                        for (int c = 0; c < chromosome_count; ++c) {
                             try {
-                                auto& result = chromosome_results[c - chrome1];
+                                auto& result = chromosome_results[c];
                                 if (!result.quality) continue;
                                 char* payload = scoped_inheritance.data() + size_t(omp_get_thread_num()) * scoped_inherit_stride;
                                 for (int item = 0; item < chunk_count; ++item) {
                                     const int animal = i_chunk[item];
                                     const bool genotyped = listeqn[animal] > 0;
-                                    const auto& record = chromosome_quality[size_t(item) * chromosome_count + c - chrome1];
+                                    const auto& record = chromosome_quality[size_t(item) * chromosome_count + c];
                                     if (!record.reported && !genotyped) continue;
                                     if (fprintf(record.reported ? result.quality : result.rejected,
                                             "%10d%5d%8d%12d%12d%8.4f\n", animkey[animal], chip_arr[animal - 1],
@@ -4582,7 +6048,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     #pragma omp single
                     {
                         if (!output_failure.failed()) try {
-                        FINDHAP_PHASE(submission_trace, "output_submission", step, 0, 0, chunk_start);
                         for (int chunk_idx = 0; chunk_idx < chunk_count; chunk_idx++) {
                             i = i_chunk[chunk_idx];
                             if (chromosome_processing) {
@@ -4590,14 +6055,14 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                                 const bool genotyped = listeqn[i] > 0;
                                 if (genotyped) continue;
                                 const auto* quality = chromosome_quality.data() + size_t(chunk_idx) * chromosome_count;
-                                for (int c = chrome1; c <= chromes; ++c) {
-                                    auto& result = chromosome_results[c - chrome1];
-                                    if (!result.quality || !quality[c - chrome1].reported) continue;
+                                for (int c = 0; c < chromosome_count; ++c) {
+                                    auto& result = chromosome_results[c];
+                                    if (!result.quality || !quality[c].reported) continue;
                                     const int id = animkey[i];
                                     if (!genotyped) {
                                         if (!result.assignments)
                                             result.assignments = outputs.open((result.directory / "fort.26").string());
-                                        const int first = startseg[c - 1], last = stopseg[c - 1];
+                                        const int first = startseg[c], last = stopseg[c];
                                         const HaplotypeId* assignments = keephap.get() + KHIDX(1, 1, first, maxped);
                                         for (int parent = 1; parent <= 2; ++parent)
                                             fast_write_hapfound_line(result.assignments, text_buffers, id, parent, steps,
@@ -4643,7 +6108,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                             // hap.inherit
                             if (usable == 1) {
                                 if (ordered_inheritance) eligible_inheritance.push_back(i);
-                                else for (int c = chrome1; c <= chromes; ++c) write_inheritance(fp28, i, c);
+                                else for (int c = 0; c < chromosome_count; ++c) write_inheritance(fp28, i, c);
                             }
 
                             if (usable == 1) {
@@ -4737,7 +6202,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             if (ordered_inheritance) {
                 report_events.phase("Inheritance file", "started", step);
                 turbohap_output::write_ordered_inheritance(fp28, eligible_inheritance, animkey.get(),
-                    patmat.get(), maxped, chrome1, chromes, startseg.get(), stopseg.get(), threads);
+                    patmat.get(), maxped, chromosome_labels, startseg.get(), stopseg.get(), threads);
                 report_events.phase("Inheritance file", "completed", step);
             }
 #ifdef FINDHAP_LOW_MEMORY_PLUS
@@ -4755,36 +6220,20 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         // ---- Write haplotype list ----
         legacy_printf("\n");
         if (step == steps) legacy_printf("    hap   freq  haplotype\n");
-        if (listout != 0 && step == 1) {
-            const auto write_library_headers = [&](FILE* library, FILE* assignments) {
-                fprintf(library, "%31s%3d %s\n", "", steps, "steps");
-                fputs("  hap_freq  tot_freq    hap_# chro step seg   locus  lngth  haplotypes\n", library);
-                fprintf(assignments, "%10s%3d %s\n", "", steps, "steps");
-                fputs("  animal  pnt step segments haplotypes\n", assignments);
-            };
-            if (chromosome_processing) {
-                for (const auto& result : chromosome_results)
-                    if (result.library) write_library_headers(result.library, result.assignments);
-            } else write_library_headers(fp25, fp26);
-        }
 
         // Write hap.found
-        FINDHAP_PHASE(library_output_trace, "library_output", step);
-        FINDHAP_LIBRARY_CALIBRATE();
-        FINDHAP_LIBRARY_ENABLE(true);
-        FINDHAP_PHASE(library_found_trace, "library_found", step);
         if (chromosome_processing) {
             if (listout == 1 || (listout == -1 && step == steps)) {
 #if FINDHAP_PARALLEL_ASSIGNMENT_OUTPUT
                 const bool written = write_chromosome_assignments(chromosome_results,
-                    startseg.get(), stopseg.get(), chrome1, chromes, keephap.get(), animkey.get(),
+                    startseg.get(), stopseg.get(), keephap.get(), animkey.get(),
                     listeqn.get(), nped, maxped, step, threads);
                 if (!written)
 #endif
-                for (int c = chrome1; c <= chromes; ++c) {
-                    FILE* output = chromosome_results[c - chrome1].assignments;
+                for (int c = 0; c < chromosome_count; ++c) {
+                    FILE* output = chromosome_results[c].assignments;
                     if (!output) continue;
-                    const int first = startseg[c - 1], segments = stopseg[c - 1] - first + 1;
+                    const int first = startseg[c], segments = stopseg[c] - first + 1;
                     const auto* assignments = keephap.get() + KHIDX(1, 1, first, maxped);
 #if FINDHAP_PARALLEL_ASSIGNMENT_OUTPUT
                     const size_t assignment_stride = 2 * (25 + size_t(11) * segments);
@@ -4807,7 +6256,7 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 const auto* assignments = keephap.get() + KHIDX(1, 1, s, maxped);
                 int* counts = hapfreq_arr.get() + (size_t(s) - 1) * maxhap;
                 const auto* retained = step == steps
-                    ? chromosome_retained.data() + size_t(chro[s - 1] - chrome1) * maxped : nullptr;
+                    ? chromosome_retained.data() + size_t(chromosome_slot[s - 1]) * maxped : nullptr;
                 for (int animal = 0; animal < nped; ++animal, assignments += 2) {
                     if (listeqn[animal + 1] == 0 && (!retained || !retained[animal])) continue;
                     if (assignments[0]) ++counts[assignments[0] - 1];
@@ -4836,7 +6285,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         // Each segment owns a contiguous assignment slice and independent
         // integer counts. Existing prior counts and the library order survive.
         {
-            FINDHAP_PHASE(count_trace, "library_assignment_counts", step);
             #pragma omp parallel for schedule(static) num_threads(threads)
             for (int segment = 1; segment <= maxseg; ++segment) {
                 const HaplotypeId* assignments = keephap.get() + KHIDX(1, 1, segment, maxped);
@@ -4856,7 +6304,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                     if (listout == 1 || (listout == -1 && step == steps))
                         fast_write_hapfound_line(fp26, text_buffers, animkey[i], pnt, step,
                             maxseg, keephap.get(), pnt, i, maxped, maxseg);
-                    FINDHAP_LIBRARY_SAMPLE(count_sample, 2);
                     for (seg = 1; seg <= maxseg; seg++) {
                         if (keephap[KHIDX(pnt, i, seg, maxped)] > 0)
                             hapfreq_arr[IDX2(keephap[KHIDX(pnt, i, seg, maxped)], seg, maxhap)]++;
@@ -4867,8 +6314,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
 #endif
         }
 
-        FINDHAP_END(library_found_trace);
-        FINDHAP_PHASE(library_list_trace, "library_list", step);
         HapListWriter library_writer(threads, text_buffers.list());
         n25 = 0;
         for (seg = 1; seg <= maxseg; seg++) {
@@ -4912,15 +6357,19 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
                 if (hapfreq_arr[IDX2(ordered_haplotype, seg, maxhap)] > 0) {
                     n++;
                     if (listout == 1 || (listout == -1 && step == steps)) {
-                        const int c = chro[seg - 1];
-                        FILE* output = chromosome_processing ? chromosome_results[c - chrome1].library : fp25;
+                        const int c = chromosome_slot[seg - 1];
+                        FILE* output = chromosome_processing ? chromosome_results[c].library : fp25;
+                        const int segment = chromosome_processing ? seg - startseg[c] + 1 : seg;
+                        const int start = chromosome_processing ? startloc[seg] - loc1[c] + 1 : startloc[seg];
+                        if (output && n == 1)
+                            turbohap_output::require_library_geometry(chromosome_labels[c], step,
+                                                                     segment, start, len_arr[seg]);
                         if (output) library_writer.append(output, {
                             &haplist_arr[IDX3(1, ordered_haplotype, seg, maxlen, maxhap)],
                             100.0 * totfreq,
                             100.0f * hapfreq_arr[IDX2(ordered_haplotype, seg, maxhap)] / haptot,
-                            ordered_haplotype, c, step,
-                            chromosome_processing ? seg - startseg[c - 1] + 1 : seg,
-                            chromosome_processing ? startloc[seg] - loc1[c - 1] + 1 : startloc[seg],
+                            ordered_haplotype, chromosome_labels[c], step,
+                            segment, start,
                             len_arr[seg]});
                     }
                     n25++;
@@ -4937,8 +6386,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             nhap_arr[(seg - 1) * FINDHAP_NHAP_STRIDE] = n;
         }
         library_writer.flush();
-        FINDHAP_END(library_list_trace);
-        FINDHAP_LIBRARY_ENABLE(false);
 
         // End of step
         if (step < steps && listout != 0) {
@@ -4957,7 +6404,6 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
             , -1, -1, chro.get(), maxhap
             );
     } // end step loop
-    FINDHAP_LIBRARY_SAVE();
     report_events.phase("Final output and file close", "started");
 
     // -------------------------------------------------------- Genotype frequency
@@ -4965,9 +6411,9 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     legacy_printf(" Frequency of codes in genotypes.filled\n");
     int64_t reported_marker_count = 0;
     if (chromosome_processing)
-        for (int c = chrome1; c <= chromes; ++c)
-            reported_marker_count += int64_t(chromosome_results[c - chrome1].reported) *
-                                     (locN[c - 1] - loc1[c - 1] + 1);
+        for (int c = 0; c < chromosome_count; ++c)
+            reported_marker_count += int64_t(chromosome_results[c].reported) *
+                                     (locN[c] - loc1[c] + 1);
     for (i = 0; i <= 9; i++) {
         if (genfreq[i] > 0)
             legacy_printf("%15ld genotypes with code %2d%12.5f%%\n",
@@ -4980,41 +6426,41 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     legacy_printf(" %d maximum haplotype number within segment\n", maxnhap);
     legacy_printf("\n");
     legacy_printf("          Starting marker within each segment\n");
-    segs = 1 + (locN[0] - loc1[0]) / maxlen;
+    segs = segments_in(0, maxlen);
     legacy_printf("   ");
     for (i = 1; i <= segs; i++) legacy_printf("%7d", i);
     legacy_printf("\n");
     legacy_printf(" Chrome\n");
     seg = 1;
-    for (chrome = chrome1; chrome <= chromes; chrome++) {
-        segs = 1 + (locN[chrome - 1] - loc1[chrome - 1]) / maxlen;
-        legacy_printf("%3d", chrome);
+    for (int c = 0; c < chromosome_count; ++c) {
+        segs = segments_in(c, maxlen);
+        legacy_printf("%3d", chromosome_labels[c]);
         for (i = seg; i <= seg + segs - 1; i++) legacy_printf("%7d", startloc[i]);
         legacy_printf("\n");
         seg += segs;
     }
     legacy_printf("\n");
     legacy_printf("          Number of haplotypes found within each segment\n");
-    segs = 1 + (locN[0] - loc1[0]) / maxlen;
+    segs = segments_in(0, maxlen);
     legacy_printf("   ");
     for (i = 1; i <= segs; i++) legacy_printf("%7d", i);
     legacy_printf("\n");
     legacy_printf(" Chrome\n");
     seg = 1;
-    for (chrome = chrome1; chrome <= chromes; chrome++) {
-        segs = 1 + (locN[chrome - 1] - loc1[chrome - 1]) / maxlen;
-        legacy_printf("%3d", chrome);
+    for (int c = 0; c < chromosome_count; ++c) {
+        segs = segments_in(c, maxlen);
+        legacy_printf("%3d", chromosome_labels[c]);
         for (i = seg; i <= seg + segs - 1; i++) legacy_printf("%7d", nhap_arr[(i - 1) * FINDHAP_NHAP_STRIDE]);
         legacy_printf("\n");
         seg += segs;
     }
     legacy_printf("\n");
     if (chromosome_processing) {
-        for (int c = chrome1; c <= chromes; ++c) {
-            const auto& result = chromosome_results[c - chrome1];
+        for (int c = 0; c < chromosome_count; ++c) {
+            const auto& result = chromosome_results[c];
             if (result.quality)
                 status_printf(" Chromosome %d: %d animals reported, including %d inferred ancestors; "
-                              "%d genotyped animals excluded\n", c, result.reported, result.ancestors, result.excluded);
+                              "%d genotyped animals excluded\n", chromosome_labels[c], result.reported, result.ancestors, result.excluded);
         }
     } else {
         if (genout > 0) legacy_printf(" %d records written to genotypes.filled\n", n31);
@@ -5060,10 +6506,10 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
         }
     };
     if (chromosome_processing) {
-        for (int c = chrome1; c <= chromes; ++c) {
-            const auto& result = chromosome_results[c - chrome1];
+        for (int c = 0; c < chromosome_count; ++c) {
+            const auto& result = chromosome_results[c];
             if (result.allele_frequency)
-                write_allele_frequencies(result.allele_frequency, loc1[c - 1], locN[c - 1],
+                write_allele_frequencies(result.allele_frequency, loc1[c], locN[c],
                     result.reported, result.ancestors - (damout == 2 ? result.male_ancestors : 0));
         }
     } else {
@@ -5071,15 +6517,22 @@ static int run_findhap(int argc, char* argv[], const findhap::Options& options) 
     }
     legacy_printf("\n");
     // Close files
+    if (exist15) {
+        // A requested run can stop before the last step in a supplied prior.
+        // Validate its remaining records before publishing any staged output.
+        prior_library_validator.drain_remaining();
+        prior_assignment_validator.drain_remaining();
+        std::string_view unused;
+        while (library_records.next(unused)) {}
+        while (assignment_records.next(unused)) {}
+    }
     pedigree_file.reset();
     genotype_file.reset();
     map_file.reset();
     hap_list_priors.reset();
     hap_found_priors.reset();
-    FINDHAP_PHASE(close_trace, "output_close");
     outputs.finish();
     if (result_directory) result_directory->publish();
-    FINDHAP_END(close_trace);
     if (findhap::defer_ancestor_quality_filter && turbohap_reporting::modern_stdout())
         status_printf("Ancestor quality filtering deferred. Provisional ancestor counts written to %s\n",
                       ancestor_filter_filename);

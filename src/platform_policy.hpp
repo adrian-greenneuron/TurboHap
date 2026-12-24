@@ -82,9 +82,6 @@
 #ifndef FINDHAP_OVERLAP_CROSSOVERS
 #define FINDHAP_OVERLAP_CROSSOVERS (TURBOHAP_NEON_WORKLOAD_PROFILE || TURBOHAP_NATIVE_INTEL_WORKLOAD_PROFILE || TURBOHAP_NATIVE_CASCADE_LAKE || TURBOHAP_NATIVE_AMD_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN)
 #endif
-#ifndef FINDHAP_GROUP_HAPFOUND
-#define FINDHAP_GROUP_HAPFOUND (TURBOHAP_NEON_WORKLOAD_PROFILE || TURBOHAP_NATIVE_INTEL_WORKLOAD_PROFILE || TURBOHAP_NATIVE_CASCADE_LAKE || TURBOHAP_NATIVE_AMD_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN)
-#endif
 // GCC 13 uses the same znver4 target for several AMD processors. Only
 // select Genoa after a native CPUID, OS vector-state and kernel build probe.
 #if defined(FINDHAP_PROBED_GENOA) && defined(__linux__) && defined(__x86_64__) && \
@@ -114,10 +111,65 @@
 #else
 #define TURBOHAP_WORKLOAD_PROFILE 0
 #endif
-// 8 November: use the qualified demand-zero library metadata on native Linux
-// Spark and qualified Intel/AMD in both engines, at every maxhap.
+// Both the portable launcher and the native CMake probe qualify generic
+// Linux AVX2 engines. Their common floor includes neither BMI2 nor VBMI.
+// Keep the wider named workload bundle independent of these defaults.
+#if defined(__linux__) && defined(__x86_64__) && defined(__AVX2__) && \
+    defined(FINDHAP_PROBED_X86_REMATCH) && FINDHAP_PROBED_X86_REMATCH && \
+    !TURBOHAP_NATIVE_MILAN && !TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE
+#define TURBOHAP_GENERIC_X86_MATCHER 1
+#else
+#define TURBOHAP_GENERIC_X86_MATCHER 0
+#endif
+#define TURBOHAP_X86_SHARED_DEFAULTS (TURBOHAP_GENERIC_X86_MATCHER || TURBOHAP_NATIVE_MILAN || TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE)
+
+#ifndef FINDHAP_GROUP_HAPFOUND
+#define FINDHAP_GROUP_HAPFOUND (TURBOHAP_NEON_WORKLOAD_PROFILE || TURBOHAP_X86_SHARED_DEFAULTS)
+#endif
+#ifndef FINDHAP_X86_SHORT_INLINE
+#define FINDHAP_X86_SHORT_INLINE TURBOHAP_X86_SHARED_DEFAULTS
+#endif
+#ifndef FINDHAP_X86_SHORT_BOUNDED
+#define FINDHAP_X86_SHORT_BOUNDED TURBOHAP_X86_SHARED_DEFAULTS
+#endif
+#ifndef FINDHAP_X86_SHORT_ALIGN
+#if TURBOHAP_X86_SHARED_DEFAULTS && !defined(FINDHAP_LOW_MEMORY)
+#define FINDHAP_X86_SHORT_ALIGN 1
+#else
+#define FINDHAP_X86_SHORT_ALIGN 0
+#endif
+#endif
+#ifndef FINDHAP_POP_SKIP_UNUSED
+#if !defined(FINDHAP_LOW_MEMORY) && (TURBOHAP_X86_SHARED_DEFAULTS || \
+    (defined(__ARM_NEON) && (defined(FINDHAP_NATIVE_GB10) || defined(FINDHAP_AXION_STD_SUGGESTIONS))))
+#define FINDHAP_POP_SKIP_UNUSED 1
+#else
+#define FINDHAP_POP_SKIP_UNUSED 0
+#endif
+#endif
+#ifndef FINDHAP_PARALLEL_ASSIGNMENT_COUNTS
+#if (defined(__linux__) && defined(FINDHAP_NATIVE_GB10) && defined(__ARM_NEON)) || TURBOHAP_X86_SHARED_DEFAULTS
+#define FINDHAP_PARALLEL_ASSIGNMENT_COUNTS 1
+#else
+#define FINDHAP_PARALLEL_ASSIGNMENT_COUNTS 0
+#endif
+#endif
+#ifndef FINDHAP_PARALLEL_ASSIGNMENT_OUTPUT
+#define FINDHAP_PARALLEL_ASSIGNMENT_OUTPUT FINDHAP_PARALLEL_ASSIGNMENT_COUNTS
+#endif
+#ifndef FINDHAP_SPLIT_TYPED_SNAPSHOT
+#if !defined(FINDHAP_LOW_MEMORY) && (!defined(FINDHAP_MMAP_PHASE_BUFFERS) || !FINDHAP_MMAP_PHASE_BUFFERS) && \
+    (TURBOHAP_X86_SHARED_DEFAULTS || (defined(__linux__) && defined(__ARM_NEON) && \
+    (defined(FINDHAP_NATIVE_GB10) || defined(FINDHAP_AXION_STD_SNAPSHOT))))
+#define FINDHAP_SPLIT_TYPED_SNAPSHOT 1
+#else
+#define FINDHAP_SPLIT_TYPED_SNAPSHOT 0
+#endif
+#endif
+
+// Allocate frequency and order metadata on demand, independently of haplotype rows.
 #ifndef FINDHAP_LIBRARY_METADATA
-#if (defined(__linux__) && defined(__ARM_NEON) && defined(FINDHAP_NATIVE_GB10) && FINDHAP_NATIVE_GB10) || TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN
+#if (defined(__linux__) && defined(__ARM_NEON) && defined(FINDHAP_NATIVE_GB10) && FINDHAP_NATIVE_GB10) || TURBOHAP_X86_SHARED_DEFAULTS
 #define FINDHAP_LIBRARY_METADATA 1
 #else
 #define FINDHAP_LIBRARY_METADATA 0
@@ -130,7 +182,7 @@
 #define FINDHAP_METADATA_CHUNK 1
 #endif
 #ifndef FINDHAP_PEDIGREE_VECTOR_BASE
-#define FINDHAP_PEDIGREE_VECTOR_BASE (TURBOHAP_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN)
+#define FINDHAP_PEDIGREE_VECTOR_BASE (TURBOHAP_NEON_WORKLOAD_PROFILE || TURBOHAP_X86_SHARED_DEFAULTS)
 #endif
 #ifndef FINDHAP_POP_FINAL_SCAN_NEON
 // The exact final validation/fill scan needs ARM64 NEON, not a CPU model or OS.
@@ -177,15 +229,15 @@
 #define FINDHAP_COMPACT_PROGENY 1
 #endif
 #ifndef FINDHAP_LIBRARY_ACTIVE_BOUND
-#define FINDHAP_LIBRARY_ACTIVE_BOUND (TURBOHAP_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN)
+#define FINDHAP_LIBRARY_ACTIVE_BOUND (TURBOHAP_NEON_WORKLOAD_PROFILE || TURBOHAP_X86_SHARED_DEFAULTS)
 #endif
 #ifndef FINDHAP_PEDIGREE_NEON_NEAR
 #define FINDHAP_PEDIGREE_NEON_NEAR TURBOHAP_NEON_WORKLOAD_PROFILE
 #endif
-// Native qualified x86 backends; explicit zero retains the earlier implementation.
+// An explicit zero selects the portable conflict loop.
 // 2 selects the existing AVX2 conflict predicate, 3 selects AVX-512BW.
 #ifndef FINDHAP_POP_CONFLICT_BACKEND
-#if TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN
+#if TURBOHAP_X86_SHARED_DEFAULTS
 #define FINDHAP_POP_CONFLICT_BACKEND 2
 #else
 #define FINDHAP_POP_CONFLICT_BACKEND 0
@@ -200,12 +252,13 @@
 #if FINDHAP_POP_CONFLICT_BACKEND == 3 && !defined(__AVX512BW__)
 #error "AVX-512 population conflicts require an AVX-512BW native target"
 #endif
-// Independently measured x86 ports. Other native profiles retain zero.
+// Select each backend separately. Only the pedigree test widens on generic v4.
 #ifndef FINDHAP_PEDIGREE_CONFLICT_BACKEND
-#if TURBOHAP_NATIVE_CASCADE_LAKE || TURBOHAP_NATIVE_MILAN
-#define FINDHAP_PEDIGREE_CONFLICT_BACKEND 2
-#elif TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE
+#if (TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE && !TURBOHAP_NATIVE_CASCADE_LAKE) || \
+    (TURBOHAP_GENERIC_X86_MATCHER && defined(__AVX512F__) && defined(__AVX512BW__))
 #define FINDHAP_PEDIGREE_CONFLICT_BACKEND 3
+#elif TURBOHAP_X86_SHARED_DEFAULTS
+#define FINDHAP_PEDIGREE_CONFLICT_BACKEND 2
 #else
 #define FINDHAP_PEDIGREE_CONFLICT_BACKEND 0
 #endif
@@ -218,7 +271,7 @@
 #endif
 #endif
 #ifndef FINDHAP_PEDIGREE_FREQUENCY_BACKEND
-#if TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE
+#if TURBOHAP_X86_SHARED_DEFAULTS
 #define FINDHAP_PEDIGREE_FREQUENCY_BACKEND 2
 #else
 #define FINDHAP_PEDIGREE_FREQUENCY_BACKEND 0
@@ -293,7 +346,7 @@
 #endif
 #ifndef FINDHAP_LM_WRITEBACK_BATCH_BYTES
 #if (defined(__linux__) && defined(FINDHAP_NATIVE_GB10) && defined(__ARM_NEON)) || \
-    ((TURBOHAP_NATIVE_X86_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN) && defined(FINDHAP_LOW_MEMORY))
+    (TURBOHAP_X86_SHARED_DEFAULTS && defined(FINDHAP_LOW_MEMORY))
 #define FINDHAP_LM_WRITEBACK_BATCH_BYTES (128 * 1024 * 1024)
 #else
 #define FINDHAP_LM_WRITEBACK_BATCH_BYTES 0
@@ -323,6 +376,9 @@
 #define FINDHAP_POP_ENCODE 2
 #elif defined(__AVX512VBMI__) && defined(__AVX512BW__)
 #define FINDHAP_POP_ENCODE 3
+#elif TURBOHAP_GENERIC_X86_MATCHER
+// Sample the same sites with AVX2 gathers, including hosts without BMI2.
+#define FINDHAP_POP_ENCODE 2
 #elif defined(__ARM_NEON) && (TURBOHAP_SHARED_LINUX_ARM_POLICY || defined(FINDHAP_NATIVE_GB10))
 #define FINDHAP_POP_ENCODE 4
 #else
@@ -357,7 +413,7 @@
 #define FINDHAP_PEDIGREE_CHROMOSOMES 1
 #endif
 #ifndef FINDHAP_PEDIGREE_EARLY_REJECT
-#define FINDHAP_PEDIGREE_EARLY_REJECT (TURBOHAP_WORKLOAD_PROFILE || TURBOHAP_NATIVE_MILAN)
+#define FINDHAP_PEDIGREE_EARLY_REJECT (TURBOHAP_NEON_WORKLOAD_PROFILE || TURBOHAP_X86_SHARED_DEFAULTS)
 #endif
 #ifndef FINDHAP_PEDIGREE_MASK_BACKEND
 #if defined(__AVX2__)
@@ -406,6 +462,10 @@
 #define TURBOHAP_PLATFORM_POLICY "ARM Neoverse V2 / NEON signatures"
 #elif defined(__ARM_NEON) && defined(FINDHAP_NATIVE_GB10)
 #define TURBOHAP_PLATFORM_POLICY "ARM GB10 / NEON signatures"
+#elif defined(__linux__) && defined(__aarch64__) && defined(__ARM_NEON) && FINDHAP_POP_ENCODE == 5
+#define TURBOHAP_PLATFORM_POLICY "ARM64 / sampled NEON signatures"
+#elif defined(__linux__) && defined(__aarch64__) && defined(__ARM_NEON) && FINDHAP_POP_ENCODE == 4
+#define TURBOHAP_PLATFORM_POLICY "ARM64 / NEON signatures"
 #elif defined(__ARM_NEON)
 #define TURBOHAP_PLATFORM_POLICY "ARM NEON / scalar signatures"
 #else
@@ -449,7 +509,7 @@
 #ifndef FINDHAP_OUTPUT_STREAMS
 #if TURBOHAP_MODERN_OUTPUT_DEFAULT
 #define FINDHAP_OUTPUT_STREAMS 2
-#elif TURBOHAP_NATIVE_MILAN && defined(FINDHAP_LOW_MEMORY)
+#elif (TURBOHAP_NATIVE_MILAN || TURBOHAP_GENERIC_X86_MATCHER) && defined(FINDHAP_LOW_MEMORY)
 #define FINDHAP_OUTPUT_STREAMS 1
 #else
 #define FINDHAP_OUTPUT_STREAMS 0
@@ -521,10 +581,18 @@
 #ifndef FINDHAP_HAPLIST_ASAN
 #define FINDHAP_HAPLIST_ASAN 0
 #endif
+// Qualified AVX2 and v3 payloads can read all eight words for a site
+// contiguously. Keep explicit layouts and AVX-512 policy independent.
+#if TURBOHAP_GENERIC_X86_MATCHER && !defined(__AVX512F__) && !defined(FINDHAP_ORDERED_LAYOUT)
+#define TURBOHAP_GENERIC_AVX2_TILES 1
+#else
+#define TURBOHAP_GENERIC_AVX2_TILES 0
+#endif
 // A generic x86 build can run on hosts with different vector capabilities.
 // Storage and the scanner must follow the same feature probe on the run host.
 #if !defined(FINDHAP_ORDERED_LAYOUT) && (defined(__i386__) || defined(__x86_64__)) && \
-    (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX512F__) && !TURBOHAP_NATIVE_MILAN
+    (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX512F__) && !TURBOHAP_NATIVE_MILAN && \
+    !TURBOHAP_GENERIC_AVX2_TILES
 #define TURBOHAP_RUNTIME_SCAN_LAYOUT 1
 #else
 #define TURBOHAP_RUNTIME_SCAN_LAYOUT 0
@@ -558,8 +626,8 @@
 #define FINDHAP_ORDERED_RECHECK 1
 #endif
 
-// The measured Milan, GB10 and Cascade Lake kernels use a constant unit word stride.
-#if (TURBOHAP_NATIVE_MILAN && FINDHAP_ORDERED_LAYOUT) || \
+// Tiled AVX2, GB10 and Cascade Lake use a constant unit word stride.
+#if ((TURBOHAP_NATIVE_MILAN || TURBOHAP_GENERIC_AVX2_TILES) && FINDHAP_ORDERED_LAYOUT) || \
     ((TURBOHAP_NEON_WORKLOAD_PROFILE || TURBOHAP_NATIVE_CASCADE_LAKE) && FINDHAP_ORDERED_LAYOUT == 2)
 #define TURBOHAP_FIXED_TILE_STRIDE 1
 #else

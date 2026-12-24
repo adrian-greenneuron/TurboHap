@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 356" width="960" height="356" role="img" aria-labelledby="title desc">
+  <title id="title">Corrected X ordering resolves both ambiguous regions</title>
+  <desc id="desc">Three X segments are shown. Segments 1 and 3 have ambiguous assignments, separated by an informative segment 2. In GNU FindHap and TurboHap legacy mode, only segment 1 is resolved; segment 3 stays as question marks and Y. Corrected TurboHap resolves both ambiguous regions, using the dam for both comparisons.</desc>
+  <style>
+    text {font-family:'DejaVu Sans',Arial,sans-serif;fill:#172f47}
+    .title {font-size:28px;font-weight:bold}
+    .sub {font-size:17px;fill:#475e72}
+    .head {font-size:19px;font-weight:bold}
+    .label {font-size:18px;font-weight:bold}
+    .code {font-family:'DejaVu Sans Mono',monospace;font-size:20px;font-weight:bold}
+    .note {font-size:15px;fill:#475e72}
+  </style>
+  <rect width="960" height="356" fill="#fff"/>
+  <text x="24" y="40" class="title">Two ambiguous regions on one X chromosome</text>
+  <text x="24" y="69" class="sub">An informative segment separates them. Each cell shows row 1 / row 2 in hap.inherit.</text>
+  <path d="M24 88H936" stroke="#c3d1d9"/>
+  <g text-anchor="middle">
+    <text x="350" y="119" class="head">Segment 1</text>
+    <text x="585" y="119" class="head">Segment 2</text>
+    <text x="820" y="119" class="head">Segment 3</text>
+    <text x="350" y="142" class="note">ambiguous</text>
+    <text x="585" y="142" class="note">informative clue</text>
+    <text x="820" y="142" class="note">ambiguous</text>
+  </g>
+  <text x="28" y="191" class="label">GNU / legacy</text>
+  <text x="28" y="269" class="label" style="fill:#116d64">Corrected</text>
+  <g stroke-width="1">
+    <rect x="248" y="157" width="204" height="57" rx="7" fill="#e8eff5" stroke="#9eb8ca"/>
+    <rect x="483" y="157" width="204" height="57" rx="7" fill="#f0f3f5" stroke="#c3d1d9"/>
+    <rect x="718" y="157" width="204" height="57" rx="7" fill="#fbeee8" stroke="#d6a382"/>
+    <rect x="248" y="235" width="204" height="57" rx="7" fill="#e1f0ec" stroke="#76a99e"/>
+    <rect x="483" y="235" width="204" height="57" rx="7" fill="#f0f3f5" stroke="#c3d1d9"/>
+    <rect x="718" y="235" width="204" height="57" rx="7" fill="#e1f0ec" stroke="#76a99e"/>
+  </g>
+  <g text-anchor="middle" class="code">
+    <text x="350" y="193">?1 / ?1</text>
+    <text x="585" y="193">1 / Y</text>
+    <text x="820" y="193">?? / Y</text>
+    <text x="350" y="271">?1 / ?2</text>
+    <text x="585" y="271">1 / Y</text>
+    <text x="820" y="271">?1 / ?2</text>
+  </g>
+  <text x="24" y="331" class="sub">The corrected rule uses the dam in each region and continues past the middle segment.</text>
+</svg>

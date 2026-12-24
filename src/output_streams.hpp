@@ -12,9 +12,11 @@
 #endif
 
 namespace turbohap_output {
+// Standard and LM can select different output kernels in the same executable.
+// Keep each mode's implementation local to its translation unit.
 // Non-null input rows contain lookup codes in [0, 5]. The inputs may refer
 // to the same haplotype. The destination is separate from both input rows.
-inline void reconstruct(const int8_t* a, const int8_t* b, int8_t* __restrict__ out,
+static inline void reconstruct(const int8_t* a, const int8_t* b, int8_t* __restrict__ out,
                         int length, const int table[6][6], const uint8_t* byte_table,
                         bool male_x) {
     int locus = 0;
@@ -62,7 +64,7 @@ inline void scalar_haplotypes(const int8_t* a, const int8_t* b, char* out, int l
     }
 }
 
-inline void encode_haplotypes(const int8_t* a, const int8_t* b,
+static inline void encode_haplotypes(const int8_t* a, const int8_t* b,
                               char* __restrict__ out, int length) {
     int locus = 0;
 #if FINDHAP_OUTPUT_STREAMS >= 2 && defined(__ARM_NEON)

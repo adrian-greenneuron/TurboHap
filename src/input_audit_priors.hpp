@@ -68,6 +68,9 @@ inline void Audit::prior_files() {
             issue(list_name,"prior_index_domain","error",list.line,21,"indices","Invalid haplotype, chromosome, step, segment, start or length.",
                 "Prior indices must be positive, fit maxhap and remain within the declared steps.","Use a matching export and options; do not renumber haplotypes independently.");continue;
         }
+        if(sentinel_step&&step!=sentinel_step)issue(list_name,"misplaced_prior_sentinel","error",list.line,34,"step",
+            "A library record for the announced next step must immediately follow its separator.",
+            "An early separator makes inference discard or misread assignments.","Restore the original step boundaries from the source export.");
         if(step<previous_step||(step==previous_step&&segment<previous_segment))issue(list_name,"prior_record_order","error",list.line,34,"step/segment",
             "Step or segment order decreases.","The engine loads groups in file order; revisiting a group can overwrite prior slots.","Restore the original step/segment ordering of complete records.");
         if(previous_step&&step>previous_step&&sentinel_step!=step)issue(list_name,"missing_prior_sentinel","error",list.line,34,"step",
@@ -106,6 +109,9 @@ inline void Audit::prior_files() {
         if(row.size()>expected&&!trim(std::string_view(row).substr(expected)).empty())issue(list_name,"extra_prior_payload","error",list.line,expected+1,"trailing fields","Non-padding data after the declared haplotype length.",
             "Extra calls may indicate shifted prior columns.","Reconcile the declared length and fixed-width payload.");
     }
+    if(sentinel_step)issue(list_name,"trailing_prior_sentinel","error",list.line+1,1,"step",
+        "The library ends immediately after a next-step separator.","The announced step has no library records.",
+        "Restore the missing final step from the source export.");
     if(list&&library.empty())issue(list_name,"empty_prior_library","error",0,0,"file","No usable haplotype library records.","An active prior set requires library entries.","Restore the complete matching library export.");
     for(auto& step_entry:library) {
         int expected_segment=1;int64_t expected_start=1;
@@ -184,13 +190,16 @@ inline void Audit::prior_files() {
             for(int i=0;i<4;++i)okay=numeric(name,found.line,f[i],names[i],*out[i])&&okay;
             if(!okay)continue;
             if(id==0&&parent==0&&segments==0) {
-                if(step!=last_step+1||f.size()!=4||found_sentinel||(found_header&&step>found_steps))issue(name,"invalid_found_sentinel","error",found.line,1,"sentinel","Invalid next-step sentinel.",
+                if(!last_step||step!=last_step+1||f.size()!=4||found_sentinel||(found_header&&step>found_steps))issue(name,"invalid_found_sentinel","error",found.line,1,"sentinel","Invalid next-step sentinel.",
                     "Sentinels must have zero animal, parent and segment count, and identify the next step.","Restore the original step boundaries.");
                 found_sentinel=step;continue;
             }
             if(id<1||parent<1||parent>2||step<1||segments<1||(found_header&&step>found_steps)) {
                 issue(name,"found_prior_domain","error",found.line,1,"header","Invalid ID, parental role, step or segment count.",
                     "Assignment indices must fit the declared prior layout.","Use positive IDs, parent 1/2 and valid step/segment counts.");continue;}
+            if(found_sentinel&&step!=found_sentinel)issue(name,"misplaced_found_sentinel","error",found.line,f[2].column,"step",
+                "An assignment for the announced next step must immediately follow its separator.",
+                "An early separator makes inference discard or misread assignments.","Restore the original step boundaries from the source export.");
             if(step<last_step)issue(name,"found_step_order","error",found.line,f[2].column,"step","Step order decreases.",
                 "The engine consumes assignments in step order.","Restore original complete-record ordering.");
             if(last_step&&step>last_step&&found_sentinel!=step)issue(name,"missing_found_sentinel","error",found.line,f[2].column,"step",
@@ -224,6 +233,9 @@ inline void Audit::prior_files() {
             ++report.metrics["prior_assignment_records"];
         }
         finish_step();
+        if(found_sentinel)issue(name,"trailing_found_sentinel","error",found.line+1,1,"step",
+            "The assignments end immediately after a next-step separator.","The announced step has no assignment records.",
+            "Restore the missing final step from the source export.");
         if(found_header&&found_steps<=100000)for(int step=1;step<=found_steps;++step)if(!seen_steps.count(step))
             issue(name,"missing_found_step","error",0,0,"step "+std::to_string(step),"No animal assignments for a declared prior step.",
                 "A complete prior import needs assignments for the declared library steps.","Restore the matching complete assignment export.");
@@ -241,14 +253,16 @@ inline void Audit::prior_files() {
                 "The reference count must be nonnegative and X boundary positive.","Restore the matching prior summary.");
         }
         high_density=values[0];x_segment=values[1];
-        if(!library.empty()&&x_segment>0) {
+        if(options_ok&&map.usable&&!library.empty()&&x_segment>0) {
             const auto& last=library.rbegin()->second;
-            int expected=int(last.size())+1;
-            if(options_ok&&options.controls[1]>0)for(const auto& s:last)if(s.second.chromosome==options.controls[1]){expected=s.first;break;}
-            if(x_segment!=expected)issue(name,"xseg_library_mismatch","error",2,1,"X_segment","Boundary disagrees with the final prior library/map.",
+            // The engine writes the locus count when this map has no X chromosome.
+            // Otherwise it writes the first X segment number in the final step.
+            int64_t expected=int64_t(map.chromosomes.size());
+            if(options.controls[1]>0)for(const auto& s:last)if(s.second.chromosome==options.controls[1]){expected=s.first;break;}
+            if(x_segment!=expected)issue(name,"xseg_library_mismatch","error",2,1,"X_segment","X boundary or no-X locus count disagrees with the final prior library/map.",
                 "The summary may belong to another reference export.","Restore hap.Xseg from the same prior run and settings.");
         }
-        while(xseg.next(row))if(!trim(row).empty())issue(name,"extra_xseg_record","warning",xseg.line,1,"record","Extra nonempty record after the two expected summary records.",
+        while(xseg.next(row))if(!trim(row).empty())issue(name,"extra_xseg_record","error",xseg.line,1,"record","Extra nonempty record after the two expected summary records.",
             "The engine does not require this extra record.","Confirm the file is an unmodified prior summary export.");
         if(high_density>=0)report.metrics["prior_high_density_reference_count"]=uint64_t(high_density);
     }

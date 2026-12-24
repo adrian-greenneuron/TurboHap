@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.10.0
+
+- Across the nine Spark benchmarks, v1.10.0 reduced runtime by **12.9% in Standard** and **12.0% in LM** compared with the published v1.9.0 results, giving each dataset equal weight. Peak memory rose by **0.6% in Standard** and **1.0% in LM**. [Comparison with v1.9.0](docs/turbohap_release_comparison_241226.md)
+
+- **Faster population matching.** Standard and LM use complete masks for short segments and successive screening panels for longer segments. The full comparison checks the candidates that pass screening.
+
+- **Lower peak memory in some long Linux LM runs.** LM releases old library pages after copying them for the next step. The benefit depends on the workload.
+
+[Complete release notes and prior migration guidance](docs/turbohap_release_notes_241226.md).
+
 ## v1.9.1
 
 - **Self-contained Linux downloads.** Choose x86-64 or Arm64. The executable selects an engine at startup and runs Standard and LM without installing a compiler or OpenMP runtime.

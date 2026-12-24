@@ -3,7 +3,7 @@ include(cmake/LinuxCompiler.cmake)
 if(CMAKE_PROJECT_NAME STREQUAL "TurboHap")
     set(turbohap_previous_project_version "${CMAKE_PROJECT_VERSION}")
 endif()
-project(TurboHap VERSION 1.9.1 LANGUAGES CXX)
+project(TurboHap VERSION 1.10.0 LANGUAGES CXX)
 turbohap_report_linux_compiler()
 turbohap_apply_linux_linker()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
@@ -140,11 +140,23 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 
-# C++17 support alone does not guarantee a linked floating-point overload.
-function(findhap_probe_float_format)
-    include(CheckCXXSourceCompiles)
+# Capability depends on the current flags, standard library and OpenMP library.
+# Reconfigure with a fresh result, including when a cross toolchain normally
+# uses static-library try-compiles.
+function(findhap_probe_linked_capability source result)
+    cmake_push_check_state(RESET)
     set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
-    check_cxx_source_compiles([=[
+    set(CMAKE_REQUIRED_LIBRARIES ${ARGN})
+    unset(${result})
+    unset(${result} CACHE)
+    check_cxx_source_compiles("${source}" ${result})
+    set(${result} "${${result}}" PARENT_SCOPE)
+    unset(${result} CACHE)
+    cmake_pop_check_state()
+endfunction()
+
+# C++17 support alone does not guarantee a linked floating-point overload.
+findhap_probe_linked_capability([=[
         #include <charconv>
         int main(int argc, char**) {
             char digits[16];
@@ -153,8 +165,6 @@ function(findhap_probe_float_format)
             return static_cast<int>(result.ec);
         }
     ]=] FINDHAP_HAS_FLOAT_TO_CHARS)
-endfunction()
-findhap_probe_float_format()
 if(FINDHAP_HAS_FLOAT_TO_CHARS)
     add_compile_definitions(FINDHAP_HAS_FLOAT_TO_CHARS=1)
 else()
@@ -162,14 +172,10 @@ else()
 endif()
 
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
-    include(CMakePushCheckState)
-    include(CheckCXXSourceCompiles)
-    cmake_push_check_state(RESET)
-    set(CMAKE_REQUIRED_LIBRARIES ${OpenMP_CXX_LIBRARIES})
-    check_cxx_source_compiles("extern \"C\" void kmp_set_blocktime(int);
+    findhap_probe_linked_capability("extern \"C\" void kmp_set_blocktime(int);
         extern \"C\" int kmp_get_blocktime();
-        int main() { kmp_set_blocktime(1); return kmp_get_blocktime(); }" FINDHAP_HAS_KMP_BLOCKTIME)
-    cmake_pop_check_state()
+        int main() { kmp_set_blocktime(1); return kmp_get_blocktime(); }"
+        FINDHAP_HAS_KMP_BLOCKTIME OpenMP::OpenMP_CXX)
     if(FINDHAP_HAS_KMP_BLOCKTIME)
         add_compile_definitions(FINDHAP_HAVE_KMP_BLOCKTIME=1)
     endif()
@@ -192,12 +198,8 @@ if(FINDHAP_MAC_MEMORY_DEFAULTS)
     add_compile_definitions(FINDHAP_MAC_MEMORY_DEFAULTS=1)
     message(STATUS "TurboHap: native Apple Silicon memory defaults")
 endif()
-option(FINDHAP_LIGHT_PROFILE "Build coarse phase diagnostics (not for benchmark timing)" OFF)
-option(FINDHAP_WORKLOAD_OPTIMISATIONS "Use the qualified workload profile on native Linux DGX Spark" ON)
+option(FINDHAP_WORKLOAD_OPTIMISATIONS "Enable native Linux DGX Spark optimisations and the shared workload on otherwise unprofiled Linux Arm64 Release targets" ON)
 set(FINDHAP_ENGINE_SOURCE src/findhap.cpp)
-if(FINDHAP_LIGHT_PROFILE)
-    add_compile_definitions(FINDHAP_PROFILE=1 FINDHAP_LIGHT_PROFILE=1)
-endif()
 # Resolve qualified ARM profiles at build time. GCC13 recognises V2 but not
 # GB10, so native Linux Spark builds also use the exact firmware product ID.
 # This selects code paths only; it does not select or bind execution cores.
@@ -437,7 +439,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
         APPEND PROPERTY INSTALL_RPATH ${turbohap_openmp_runpaths})
 endif()
 install(TARGETS findhap turbohap-build-info turbohap-validate-inputs RUNTIME DESTINATION bin)
-install(FILES LICENSE README.md MACOS.md CITATION.cff CHANGELOG.md SHA256SUMS
+install(FILES LICENSE README.md MACOS.md CITATION.cff CHANGELOG.md SHA256SUMS PUBLIC_PACKAGE_FILES.json
     DESTINATION share/doc/turbohap)
 install(DIRECTORY docs examples DESTINATION share/doc/turbohap PATTERN "__pycache__" EXCLUDE)
 

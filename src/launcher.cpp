@@ -120,11 +120,23 @@ int main(int argc, char* argv[]) {
     bool row_policy_seen = false;
     bool validation_seen = false;
     bool stdout_seen = false;
-    bool x_progeny_seen = false;
+    bool x_progeny_seen = false, x_orientation_seen = false;
+    bool both_x_corrections = false;
     bool processing_scope_seen = false;
     constexpr char x_progeny_prefix[] = "--x-progeny=";
-    constexpr auto x_progeny_prefix_length = sizeof(x_progeny_prefix) - 1;
+    constexpr char x_orientation_prefix[] = "--x-orientation=";
     constexpr char x_progeny_usage[] = "use --x-progeny=legacy or --x-progeny=corrected";
+    constexpr char x_orientation_usage[] = "use --x-orientation=legacy or --x-orientation=corrected";
+    auto select_x_policy = [](const char* value, const char* usage, const char* name,
+                              bool& seen, bool& selected) {
+        const bool corrected = std::strcmp(value, "corrected") == 0;
+        if (!corrected && std::strcmp(value, "legacy") != 0)
+            throw std::runtime_error(usage);
+        if (seen && corrected != selected)
+            throw std::runtime_error(std::string("conflicting ") + name + " values");
+        selected = corrected;
+        seen = true;
+    };
     constexpr char scope_prefix[] = "--processing-scope=";
     constexpr char scope_usage[] = "use --processing-scope=legacy or --processing-scope=chromosome";
     std::vector<char*> original(argv, argv + argc);
@@ -134,15 +146,18 @@ int main(int argc, char* argv[]) {
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--low-memory") == 0) low_memory = true;
             else if (std::strcmp(argv[i], "--cpu-info") == 0) cpu_info = true;
-            else if (std::strncmp(argv[i], x_progeny_prefix, x_progeny_prefix_length) == 0) {
-                const char* value = argv[i] + x_progeny_prefix_length;
-                const bool corrected = std::strcmp(value, "corrected") == 0;
-                if (!corrected && std::strcmp(value, "legacy") != 0)
-                    throw std::runtime_error(x_progeny_usage);
-                if (x_progeny_seen && corrected != findhap::progeny::fix_x_progeny)
-                    throw std::runtime_error("conflicting --x-progeny values");
-                findhap::progeny::fix_x_progeny = corrected;
-                x_progeny_seen = true;
+            else if (std::strcmp(argv[i], "--x-corrections") == 0)
+                both_x_corrections = true;
+            else if (std::strncmp(argv[i], "--x-corrections=", sizeof("--x-corrections=") - 1) == 0)
+                throw std::runtime_error("--x-corrections takes no value");
+            else if (std::strncmp(argv[i], x_orientation_prefix, sizeof(x_orientation_prefix) - 1) == 0) {
+                select_x_policy(argv[i] + sizeof(x_orientation_prefix) - 1, x_orientation_usage,
+                                "--x-orientation", x_orientation_seen, findhap::progeny::fix_x_orientation);
+            } else if (std::strcmp(argv[i], "--x-orientation") == 0)
+                throw std::runtime_error(x_orientation_usage);
+            else if (std::strncmp(argv[i], x_progeny_prefix, sizeof(x_progeny_prefix) - 1) == 0) {
+                select_x_policy(argv[i] + sizeof(x_progeny_prefix) - 1, x_progeny_usage,
+                                "--x-progeny", x_progeny_seen, findhap::progeny::fix_x_progeny);
             } else if (std::strcmp(argv[i], "--x-progeny") == 0 ||
                        std::strcmp(argv[i], "--fix-x-progeny") == 0 ||
                        std::strncmp(argv[i], "--fix-x-progeny=", sizeof("--fix-x-progeny=") - 1) == 0)
@@ -195,12 +210,17 @@ int main(int argc, char* argv[]) {
             (findhap::whole_genome_high_density || findhap::defer_ancestor_quality_filter ||
              findhap::defer_genotyped_quality_filter))
             throw std::runtime_error("chromosome processing requires local coverage and active output quality filters");
-        // Resolve after parsing so chromosome scope wins in either argument order.
-        // Keep the requested value for an explicit, one-time override diagnostic.
-        const bool x_progeny_overridden = findhap::processing::by_chromosome &&
-            x_progeny_seen && !findhap::progeny::fix_x_progeny;
-        if (findhap::processing::by_chromosome)
+        // Check direct conflicts before applying scope rules, in either order.
+        const bool legacy_progeny = x_progeny_seen && !findhap::progeny::fix_x_progeny;
+        const bool legacy_orientation = x_orientation_seen && !findhap::progeny::fix_x_orientation;
+        if (both_x_corrections && legacy_progeny)
+            throw std::runtime_error("--x-corrections conflicts with --x-progeny=legacy");
+        if (both_x_corrections && legacy_orientation)
+            throw std::runtime_error("--x-corrections conflicts with --x-orientation=legacy");
+        if (both_x_corrections || findhap::processing::by_chromosome) {
             findhap::progeny::fix_x_progeny = true;
+            findhap::progeny::fix_x_orientation = true;
+        }
         argv[count] = nullptr;
         if (count > 1 && std::strcmp(argv[1], "--help") == 0) {
             std::puts(
@@ -208,7 +228,8 @@ int main(int argc, char* argv[]) {
                 "Usage: findhap [threads] [--low-memory] [--cpu-policy=auto|inherit|performance]\n"
                 "               [--row-schedule=auto|static|dynamic] [--cpu-info]\n"
                 "               [--input-validation=strict|warn] [--stdout=legacy|modern]\n"
-                "               [--x-progeny=legacy|corrected] [--processing-scope=legacy|chromosome]\n\n"
+                "               [--x-progeny=legacy|corrected] [--x-orientation=legacy|corrected]\n"
+                "               [--x-corrections] [--processing-scope=legacy|chromosome]\n\n"
                 "Standard mode prioritizes speed. --low-memory reduces peak memory.\n"
                 "Options may appear before or after the thread count.\n"
                 "Without a thread count, honour OMP_NUM_THREADS; native Apple Silicon auto uses P-core count.\n"
@@ -225,8 +246,12 @@ int main(int argc, char* argv[]) {
                 "Unsafe headers, sizes, truncated records and unsupported genotype codes always fail.\n"
                 "--x-progeny=legacy|corrected: parental evidence when inferring ungenotyped males from offspring.\n"
                 "legacy (default) preserves FindHap v3 scoring. corrected uses segment-specific evidence and can change result files.\n"
+                "--x-orientation=legacy|corrected: order ambiguous male X haplotypes and assign inheritance codes.\n"
+                "legacy (whole-genome default) compares the sire and dam. An unknown sire gives no match.\n"
+                "corrected compares the dam twice. This option is independent of --x-progeny.\n"
+                "--x-corrections enables corrected X progeny scoring and male X ordering. Do not combine it with an explicit legacy X setting.\n"
                 "--processing-scope=legacy|chromosome: use genome-wide rules (default) or score and report each chromosome separately.\n"
-                "Chromosome scope always uses corrected X-progeny scoring, overriding an explicit --x-progeny=legacy.\n"
+                "Chromosome scope automatically enables --x-corrections and overrides individual legacy X settings.\n"
                 "Chromosome scope writes one result set per chromosome under chromosome-results/.\n"
                 "--stdout=legacy|modern: choose console presentation; result files are unchanged.\n"
 #if FINDHAP_MODERN_STDOUT_DEFAULT
@@ -303,12 +328,18 @@ int main(int argc, char* argv[]) {
         diagnostic(std::cerr, policy, request.effective, decision);
         if (findhap::processing::by_chromosome) {
             std::cerr << "TurboHap warning: chromosome processing automatically uses "
-                         "corrected X-progeny scoring. ";
-            if (x_progeny_overridden)
+                         "corrected X-progeny scoring and male X orientation. ";
+            if (legacy_progeny)
                 std::cerr << "Your --x-progeny=legacy setting has been overridden. ";
-            std::cerr << "There is no need to specify --x-progeny separately.\n";
-        } else if (findhap::progeny::fix_x_progeny)
-            std::cerr << "TurboHap: segment-specific X progeny scoring enabled\n";
+            if (legacy_orientation)
+                std::cerr << "Your --x-orientation=legacy setting has been overridden. ";
+            std::cerr << "There is no need to specify --x-corrections separately.\n";
+        } else {
+            if (findhap::progeny::fix_x_progeny)
+                std::cerr << "TurboHap: segment-specific X progeny scoring enabled\n";
+            if (findhap::progeny::fix_x_orientation)
+                std::cerr << "TurboHap: corrected male X orientation enabled\n";
+        }
         if (!findhap::macos::json().empty())
             std::cerr << "TurboHap Mac scheduling: " << findhap::macos::json() << '\n';
         std::vector<int> allowed;

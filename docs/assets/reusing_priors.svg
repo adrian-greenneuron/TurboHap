@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 452" width="960" height="452" role="img" aria-labelledby="title desc">
+  <title id="title">One reference, two ways to update the same cohort</title>
+  <desc id="desc">Both updates use the same prior files and full pedigree. Only genotypes.txt changes. The first run submits 12,500 genotypes and writes 12,500 rows. The second submits 250,000 and writes 250,705 rows including 705 inferred female ancestors.</desc>
+  <style>
+    text {font-family:'DejaVu Sans',Arial,sans-serif;fill:#172f47}
+    .title {font-size:28px;font-weight:bold}
+    .note {font-size:17px;fill:#475e72}
+    .label {font-size:18px;font-weight:bold}
+    .file {font-family:'DejaVu Sans Mono',monospace;font-size:18px;font-weight:bold}
+    .value {font-size:24px;font-weight:bold}
+    .new {fill:#116d64}
+    .ref {fill:#25597e}
+  </style>
+  <rect width="960" height="452" fill="#fff"/>
+  <text x="24" y="39" class="title">One reference, two ways to update the same cohort</text>
+  <text x="24" y="69" class="note">Both Spark runs use the same 80,000 loci, 288,576 pedigree records and three prior files.</text>
+  <rect x="24" y="91" width="912" height="67" rx="7" fill="#eaf1f7"/>
+  <text x="40" y="131" class="label ref">237,500 reference animals</text>
+  <path d="M327 124h44m-10-9 10 9-10 9" stroke="#25597e" stroke-width="3" fill="none"/>
+  <g class="file" text-anchor="middle">
+    <text x="484" y="131">hap.listpriors</text>
+    <text x="686" y="131">hap.foundpriors</text>
+    <text x="866" y="131">hap.Xseg</text>
+  </g>
+  <path d="M585 108v33M790 108v33" stroke="#b4c7d5" stroke-width="1.5"/>
+  <text x="24" y="201" class="label">Update</text>
+  <text x="207" y="201" class="file">genotypes.txt</text>
+  <text x="692" y="201" class="file">genotypes.filled</text>
+  <path d="M24 216H936M24 323H936" stroke="#c3d1d9" stroke-width="1.5"/>
+  <text x="24" y="260" class="label">New only</text>
+  <text x="24" y="289" class="note">12,500 rows</text>
+  <text x="24" y="367" class="label">Resubmit all</text>
+  <text x="24" y="396" class="note">250,000 rows</text>
+  <rect x="207" y="240" width="400" height="26" fill="#edf1f4"/>
+  <rect x="207" y="240" width="20" height="26" fill="#158376"/>
+  <rect x="207" y="347" width="20" height="26" fill="#158376"/>
+  <rect x="227" y="347" width="380" height="26" fill="#336b94"/>
+  <text x="207" y="292" class="note new">12,500 new animals</text>
+  <text x="207" y="399" class="note"><tspan class="new">12,500 new</tspan><tspan dx="8">+</tspan><tspan dx="8" class="ref">237,500 reference animals</tspan></text>
+  <path d="M624 253h44m-10-9 10 9-10 9M624 360h44m-10-9 10 9-10 9" stroke="#617788" stroke-width="3" fill="none"/>
+  <text x="692" y="261" class="value">12,500</text>
+  <text x="692" y="292" class="note">All from the new batch</text>
+  <text x="692" y="368" class="value">250,705</text>
+  <text x="692" y="399" class="note">Includes 705 ancestors</text>
+  <text x="24" y="436" class="note">Bar length shows the number of genotypes submitted. The new batch is 5% of the cohort.</text>
+</svg>

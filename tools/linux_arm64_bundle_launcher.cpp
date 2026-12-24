@@ -73,15 +73,15 @@ int main(int argc, char* argv[], char* envp[]) {
                     engine->name, host.model.c_str(), reason, caps.tokens().substr(1).c_str());
         return 0;
     }
-    std::fprintf(stderr, "TurboHap Arm64 static engine: %s\n"
-                 "TurboHap warning: For maximum performance, compile natively on the target system.\n",
-                 engine->name);
+    std::fprintf(stderr, "TurboHap Arm64 static engine: %s\n", engine->name);
     while (engine) {
         const int error = launch_static_engine(*engine, argv, envp);
         if (request == "baseline" || engine->isa == ArmIsa::neon) return error;
         engine = select_arm_engine(engines, match_model, caps, engine);
         if (engine) std::fprintf(stderr, "TurboHap: trying compatible engine %s\n", engine->name);
     }
-    std::fputs("TurboHap: accelerated Arm64 engines could not start. Check executable-memory support or build natively.\n", stderr);
+    std::fputs("TurboHap: accelerated Arm64 engines could not start. "
+               "Check executable-memory support or build natively. "
+               "For a baseline diagnostic set TURBOHAP_ARM_ENGINE=baseline.\n", stderr);
     return 126;
 }

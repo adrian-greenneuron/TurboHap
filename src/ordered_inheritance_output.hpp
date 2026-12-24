@@ -18,8 +18,8 @@ inline constexpr size_t inheritance_batch_bytes = 4 * 1024 * 1024;
 // visit each segment once and expand both parents from the same stored pair.
 template<class Pair>
 void write_ordered_inheritance(FILE* output, const std::vector<int>& eligible,
-        const int* ids, const Pair* states, int animals, int first_chromosome,
-        int last_chromosome, const int* starts, const int* stops, int threads) {
+        const int* ids, const Pair* states, int animals,
+        const std::vector<int>& labels, const int* starts, const int* stops, int threads) {
     if (eligible.empty()) return;
     struct Chromosome {
         int first, count;
@@ -28,11 +28,11 @@ void write_ordered_inheritance(FILE* output, const std::vector<int>& eligible,
     };
     std::vector<Chromosome> chromosomes;
     size_t fixed_bytes = 0;
-    for (int c = first_chromosome; c <= last_chromosome; ++c) {
-        Chromosome chr{starts[c-1], std::max(0, stops[c-1] - starts[c-1] + 1), {}, 0};
+    for (size_t c = 0; c < labels.size(); ++c) {
+        Chromosome chr{starts[c], stops[c] - starts[c] + 1, {}, 0};
         for (int parent = 0; parent < 2; ++parent) {
             char* const begin = chr.suffix[parent].data();
-            char* end = append_integer(begin, c, 4);
+            char* end = append_integer(begin, labels[c], 4);
             end = append_integer(end, parent + 1, 2);
             *end++ = ' ';
             *end++ = ' ';

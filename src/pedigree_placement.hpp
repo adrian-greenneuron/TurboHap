@@ -7,20 +7,15 @@
 
 namespace findhap::pedigree_placement {
 
-enum class Mode { automatic, fixed, weighted };
+enum class Mode { automatic, weighted };
 
 inline bool allow_default_placement = false;
 inline bool inherit_placement = false;
 
 inline Mode requested_mode(int threads, int chromosomes) {
     if (inherit_placement) return Mode::automatic;
-    const char* mode = std::getenv("FINDHAP_PEDIGREE_ASSIGNMENT");
-    if (!mode)
-        return allow_default_placement && threads > 1 && chromosomes < threads ? Mode::weighted : Mode::automatic;
-    if (std::strcmp(mode, "auto") == 0) return Mode::automatic;
-    if (std::strcmp(mode, "fixed") == 0) return Mode::fixed;
-    if (std::strcmp(mode, "weighted") == 0) return Mode::weighted;
-    throw std::runtime_error("invalid experimental pedigree assignment; use auto, fixed or weighted");
+    return allow_default_placement && threads > 1 && chromosomes < threads
+        ? Mode::weighted : Mode::automatic;
 }
 
 inline std::vector<placement::Cpu> fixed_cores(int workers, Mode mode) {
@@ -56,7 +51,6 @@ inline std::vector<placement::Cpu> fixed_cores(int workers, Mode mode) {
 
 inline std::vector<double> relative_rates(const std::vector<placement::Cpu>& cores) {
     if (cores.empty()) return {};
-    const char* measured = std::getenv("FINDHAP_PEDIGREE_SLOW_CORE_RATE");
     std::vector<double> rates;
     rates.reserve(cores.size());
     const auto fastest_kind = cores.front().kind;
@@ -66,19 +60,10 @@ inline std::vector<double> relative_rates(const std::vector<placement::Cpu>& cor
     constexpr std::uint64_t cortex_x925 = UINT64_C(0x4100d850), cortex_a725 = UINT64_C(0x4100d870);
     const bool use_spark_rate = TURBOHAP_NEON_WORKLOAD_PROFILE && kinds.size() == 2 &&
         fastest_kind == cortex_x925 && kinds.count(cortex_a725);
-    double slow_core_rate = 0.627;
-    if (!measured) {
-        if (!use_spark_rate) {
-            for (const auto& core : cores) rates.push_back(double(core.capacity) / cores.front().capacity);
-            return rates;
-        }
-    } else {
-        char* end;
-        slow_core_rate = std::strtod(measured, &end);
-        if (end == measured || *end || !(slow_core_rate > 0 && slow_core_rate <= 1))
-            throw std::runtime_error("experimental slower-core rate must be greater than zero and at most one");
-        if (kinds.size() != 2)
-            throw std::runtime_error("a calibrated slower-core rate requires two core types");
+    constexpr double slow_core_rate = 0.627;
+    if (!use_spark_rate) {
+        for (const auto& core : cores) rates.push_back(double(core.capacity) / cores.front().capacity);
+        return rates;
     }
     for (const auto& core : cores) rates.push_back(core.kind == fastest_kind ? 1.0 : slow_core_rate);
     return rates;

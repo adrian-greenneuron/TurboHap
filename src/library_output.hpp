@@ -26,7 +26,7 @@ inline bool fixed_five(char* destination, double value) {
 // Match the first 58 bytes of the historical snprintf(..., 59, ...) header.
 // Preserve printf's fixed conversion and minimum-width/overflow semantics.
 template<bool FastFloat = false>
-inline void haplist_header(char* destination, float hap_pct, double tot_pct,
+inline bool haplist_header(char* destination, float hap_pct, double tot_pct,
                            int hap_num, int chrom, int step, int segment,
                            int start, int length) {
     char header[96]; // 20 float bytes + at most six 11-byte integers + separator.
@@ -49,7 +49,7 @@ inline void haplist_header(char* destination, float hap_pct, double tot_pct,
         // original truncation exactly rather than shifting/rounding fields.
         std::snprintf(destination, 59, "%10.5f%10.5f%10d%3d%3d%7d%8d%6d ",
                       hap_pct, tot_pct, hap_num, chrom, step, segment, start, length);
-        return;
+        return false;
     }
     char* end = header + 20;
     end = append_integer(end, hap_num, 10);
@@ -61,5 +61,6 @@ inline void haplist_header(char* destination, float hap_pct, double tot_pct,
     *end = ' ';
     std::memcpy(destination, header, 58);
     destination[58] = '\0';
+    return end - header == 57;
 }
 }

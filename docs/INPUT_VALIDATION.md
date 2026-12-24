@@ -1,6 +1,6 @@
 # Checking TurboHap input files
 
-Green Neuron AI · TurboHap v1.9.0
+Green Neuron AI · TurboHap v1.10.0
 
 `turbohap-validate-inputs` examines the complete supported input set before
 inference. It collects structural errors and cross-file inconsistencies into
@@ -8,7 +8,12 @@ one report, rather than stopping at the first bad record. Each issue has a
 count, an explanation, suggested corrective action and example locations.
 It does not repair data or open inference result files.
 
-The auditor and the imputation program serve different purposes. The auditor lists issues across the dataset in one pass. During inference, TurboHap checks inputs before opening result files and stops when an unsafe record prevents a reliable run. A warning for duplicate genotype rows in the auditor requires action: both inference modes reject a second row for the same pedigree animal, even under `--input-validation=warn`. Resolve the duplicate in the original export and rerun the audit. Both programs require a finite `errate` between 0 and 1 inclusive.
+The auditor and the imputation program serve different purposes. The auditor lists issues across the dataset in one pass. During inference, TurboHap checks inputs before replacing final result files and stops when an unsafe record prevents a reliable run. A warning for duplicate genotype rows in the auditor requires action: both inference modes reject a second row for the same pedigree animal, even under `--input-validation=warn`. Resolve the duplicate in the original export and rerun the audit. Both programs require a finite `errate` between 0 and 1 inclusive.
+
+Both the auditor and the inference program reject imported priors whose segments overlap or leave
+loci uncovered within a step. They also reject missing, early or trailing
+step separators, embedded NUL bytes, extra assignment fields and malformed
+`hap.Xseg` summary records.
 
 ## Build and run
 
@@ -53,11 +58,11 @@ as blocked; independently usable files continue to be examined.
 | `pedigree.file` | Five required fields, integer ranges, positive unique animal IDs, record width, sex/date review, missing ancestors, self-parentage, identical sire/dam, parental sex/date conflicts and directed ancestry cycles. Extra metadata columns are identified as informational. |
 | `chromosome.data` | Header, complete row schema, consistent chip columns, positive indices, consecutive overall/within-chromosome ordinals, chromosome grouping, nondecreasing positions and chip ordinals. Duplicate marker names produce a review warning. |
 | `genotypes.txt` | Exact fixed-width header, column-31 separator, every declared genotype call, truncation, extra calls, unsupported bytes, chip/map length agreement and pedigree joins. Duplicate or decreasing animal IDs are reported for review. |
-| `hap.listpriors` | When active: headers, percentages, step/segment ordering and sentinels, unique haplotype references, complete `0..2` payloads, consistent geometry, chromosome bounds, full marker coverage and agreement with the options/map schedule. Frequency totals have rounding tolerance and produce review warnings when inconsistent. |
-| `hap.foundpriors` | When active: matching headers, steps and sentinels, paired parental records, duplicate assignments, assignment widths and every positive haplotype reference against the corresponding library step/segment. Prior animals outside the current pedigree are reported for review. |
-| `hap.Xseg` | When active: both required numeric summary records, nonnegative reference count, valid X-segment boundary and agreement with the final library. Extra nonempty records are reported. |
+| `hap.listpriors` | When active: headers, percentages, step/segment ordering and correctly placed sentinels, unique haplotype references, complete `0..2` payloads, consistent geometry, chromosome bounds, no overlap or gap within each step, full marker coverage and agreement with the options/map schedule. Frequency totals have rounding tolerance and produce review warnings when inconsistent. |
+| `hap.foundpriors` | When active: matching headers, steps and correctly placed sentinels, paired parental records, duplicate assignments, exact assignment widths and every positive haplotype reference against the corresponding library step/segment. Prior animals outside the current pedigree are reported for review. |
+| `hap.Xseg` | When active: both required numeric summary records, nonnegative reference count, and agreement with the final library and map. With X present, the second record identifies its first segment in the final step; with no X, it equals the number of loci. Extra nonempty records are errors. |
 
-The four ordinary files are required. Prior import is activated by
+The four ordinary files are required. [Prior import](REUSING_PRIORS.md#set-up-an-update) is activated by
 `hap.listpriors`; the audit then requires and checks its matching
 `hap.foundpriors` and `hap.Xseg`. Without `hap.listpriors`, an existing
 `hap.foundpriors` is reported as unused and an existing `hap.Xseg` is identified

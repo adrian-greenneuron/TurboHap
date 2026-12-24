@@ -42,14 +42,14 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-"$cmake" -S "$src" -B "$work" -DCMAKE_BUILD_TYPE=Release \
+"$cmake" -S "$src" -B "$work" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
     -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DOpenMP_ROOT="$omp"
 "$cmake" --build "$work" --parallel 3
 
 mkdir -p "$HOME/Applications"
 stage=$(mktemp -d "$HOME/Applications/.TurboHap.XXXXXX")
 "$cmake" --install "$work" --prefix "$stage"
-/usr/bin/python3 "$stage/share/doc/turbohap/examples/check_installation.py" --binary "$stage/bin/findhap"
+/usr/bin/python3 "$src/tests/check_example.py" --binary "$stage/bin/findhap"
 touch "$stage/.turbohap-install"
 # Atomically switch all three programs together after the installed example passes.
 ln -s "$stage" "$stage/activate"

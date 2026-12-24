@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 398" width="960" height="398" role="img" aria-labelledby="title desc">
+  <title id="title">One X chromosome, two rows in the file</title>
+  <desc id="desc">Bull 4 inherits a Y from sire 2 and an X from dam 3. In the example, his two stored rows both contain haplotype 1 at the first X segment. At the next segment they contain 1 and 2. Both of those assignments match his dam.</desc>
+  <style>
+    text {font-family:'DejaVu Sans',Arial,sans-serif;fill:#172f47}
+    .title {font-size:28px;font-weight:bold}
+    .sub {font-size:17px;fill:#475e72}
+    .head {font-size:19px;font-weight:bold}
+    .label {font-size:17px;font-weight:bold}
+    .note {font-size:15px;fill:#475e72}
+    .sire {fill:#25597e}
+    .dam {fill:#116d64}
+    .hap {font-size:20px;font-weight:bold;fill:white}
+  </style>
+  <rect width="960" height="398" fill="#fff"/>
+  <text x="24" y="40" class="title">One X chromosome, two rows in the file</text>
+  <text x="24" y="69" class="sub">The example follows bull 4 and the two X-specific segments recorded for him.</text>
+  <path d="M24 88H936 M412 108V372" stroke="#c3d1d9"/>
+  <text x="24" y="123" class="head">What bull 4 inherits</text>
+  <text x="438" y="123" class="head">What the program has to order</text>
+  <g text-anchor="middle">
+    <rect x="24" y="147" width="162" height="57" rx="7" fill="#dfecf5" stroke="#749eb8"/>
+    <text x="105" y="171" class="label sire">Sire 2</text>
+    <text x="105" y="192" class="note sire">XY</text>
+    <rect x="222" y="147" width="162" height="57" rx="7" fill="#e1f0ec" stroke="#76a99e"/>
+    <text x="303" y="171" class="label dam">Dam 3</text>
+    <text x="303" y="192" class="note dam">XX</text>
+    <path d="M105 205V215L169 272" fill="none" stroke="#25597e" stroke-width="3"/>
+    <path d="M303 205V215L239 272" fill="none" stroke="#116d64" stroke-width="3"/>
+    <path d="M160 273L174 277L168 264Z" fill="#25597e"/>
+    <path d="M248 273L234 277L240 264Z" fill="#116d64"/>
+    <text x="85" y="247" class="label sire">Y</text>
+    <text x="324" y="247" class="label dam">X</text>
+    <rect x="113" y="283" width="182" height="43" rx="7" fill="#f0f3f5" stroke="#b4c5cf"/>
+    <text x="204" y="311" class="label">Bull 4 <tspan class="dam">X</tspan><tspan class="sire">Y</tspan></text>
+    <text x="204" y="357" class="note">Only the dam supplies X-specific DNA.</text>
+    <text x="615" y="165" class="label">Segment 1</text>
+    <text x="834" y="165" class="label">Segment 2</text>
+    <text x="615" y="188" class="note">Same assignment</text>
+    <text x="834" y="188" class="note">Different assignments</text>
+    <text x="473" y="231" class="label">Row 1</text>
+    <text x="473" y="286" class="label">Row 2</text>
+    <path d="M612 224H826 M612 279H826" stroke="#ccd8e0" stroke-width="4"/>
+    <g fill="#356399">
+      <rect x="540" y="204" width="150" height="40" rx="6"/>
+      <rect x="540" y="259" width="150" height="40" rx="6"/>
+      <rect x="759" y="204" width="150" height="40" rx="6"/>
+    </g>
+    <rect x="759" y="259" width="150" height="40" rx="6" fill="#a64e17"/>
+    <text class="hap" x="615" y="231">1</text>
+    <text class="hap" x="615" y="286">1</text>
+    <text class="hap" x="834" y="231">1</text>
+    <text class="hap" x="834" y="286">2</text>
+    <text x="688" y="342" class="sub">The numbers identify haplotypes within a segment.</text>
+    <text x="688" y="366" class="sub">At segment 2, the dam carries both 1 and 2.</text>
+  </g>
+</svg>

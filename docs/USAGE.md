@@ -4,7 +4,8 @@
 findhap [threads] [--low-memory] [--cpu-policy=auto|inherit|performance]
         [--row-schedule=auto|static|dynamic] [--cpu-info]
         [--input-validation=strict|warn] [--stdout=legacy|modern]
-        [--x-progeny=legacy|corrected] [--processing-scope=legacy|chromosome]
+        [--x-progeny=legacy|corrected] [--x-orientation=legacy|corrected]
+        [--x-corrections] [--processing-scope=legacy|chromosome]
 ```
 
 The default is TurboHap. Add `--low-memory` to select TurboHap LM. Both modes
@@ -13,12 +14,12 @@ The flag may precede or follow the thread count. `findhap --help` prints usage.
 
 Standard and LM automatically select a 512-candidate scanner for population matching. Continue to set the thread count and analysis options as usual. To see which scanner your installation uses, inspect the [per-mode build report](PROCESSORS.md#how-can-i-see-which-settings-my-build-uses).
 
-Use a positive one- or two-digit thread count, capped by the OpenMP maximum.
+Use a positive decimal thread count, capped by the OpenMP maximum.
 Without it, Linux uses the OpenMP default, which can be set with
 `OMP_NUM_THREADS`. Native Apple Silicon automatic mode instead uses the
 performance-core count when neither a positional count nor `OMP_NUM_THREADS`
-is supplied. The original two-character interpretation is retained:
-`100` means 10, and `010` means 1. TurboHap still ignores trailing positional
+is supplied. TurboHap reads the whole thread count. For example, `100` requests
+100 threads and `010` requests 10. TurboHap still ignores trailing positional
 arguments from legacy FindHap commands. Unrecognised long options such as
 `--lowmemory` cause an error. Use `findhap --help` to check the option names.
 
@@ -26,14 +27,16 @@ arguments from legacy FindHap commands. Unrecognised long options such as
 
 Normal commands use `--cpu-policy=auto`; no extra flag is needed. On a native
 Linux DGX Spark build, this discovers the complete faster core group and uses it
-when the effective thread count fits. A larger request retains the available
+when the effective thread count fits. All OpenMP workers inherit that group at
+startup. A larger request retains the available
 allocation. When TurboHap controls placement and there are fewer chromosomes
 than threads, it pins workers for the main pedigree pass and gives faster cores
 more segment work. It restores each worker's prior affinity after the pass.
 
 Existing CPU restrictions and explicit `OMP_PLACES`, `OMP_PROC_BIND` or
 `GOMP_CPU_AFFINITY` settings take precedence in automatic mode, including
-`OMP_PROC_BIND=FALSE`. Busy cores remain eligible: this policy does not reserve
+`OMP_PROC_BIND=FALSE`. The Spark also honours LLVM OpenMP's `KMP_AFFINITY` and
+`KMP_HW_SUBSET`. Busy cores remain eligible: this policy does not reserve
 cores or manage other jobs.
 
 Qualifying AMD EPYC Milan, Genoa and Turin builds, and Intel Cascade Lake builds, default to
@@ -115,7 +118,20 @@ run in both strict and warn modes and reports the two line numbers in
 
 Optional `hap.listpriors`, `hap.foundpriors` and `hap.Xseg` contain compatible
 prior haplotype results. Keep these files together when reusing a reference or
-imputing additional animals. In a fresh update directory, copy the reference run’s `hap.list` to `hap.listpriors`, `hap.found` to `hap.foundpriors` and `hap.Xseg` under its original name. Keep the original reference intact because an update rewrites its working copy of `hap.Xseg`. [Worked update and input preparation](turbohap_prior_benchmarks_061226.md#recreate-the-inputs)
+imputing additional animals. In a fresh update directory, copy the reference run’s `hap.list` to `hap.listpriors`, `hap.found` to `hap.foundpriors` and `hap.Xseg` under its original name. Keep the original reference intact because an update rewrites its working copy of `hap.Xseg`. [Reusing haplotype libraries](REUSING_PRIORS.md) · [Benchmark input preparation](turbohap_prior_benchmarks_241226.md#recreate-the-inputs)
+
+Each positive assignment must refer to an original
+haplotype ID in the same step and segment. Use zero for an unknown assignment.
+All library rows for a segment must agree on the chromosome and marker range.
+Within each step, imported segments must cover every locus on each chromosome
+exactly once. TurboHap stops with a diagnostic if they overlap or leave a gap.
+Segments from different steps may cover the same loci.
+Each prior step must have its next-step separator followed immediately by that
+step's records. Assignment rows must contain exactly their declared number of
+haplotype references. TurboHap rejects embedded NUL bytes, incomplete or extra
+prior fields, and malformed `hap.Xseg` summary records before replacing final result
+files. Re-export damaged priors from the original inputs rather than editing
+individual records.
 
 ## Options
 
@@ -171,6 +187,24 @@ Supported native builds avoid eagerly committing unused frequency and order meta
 Additional files created by the original options combinations, including
 `do_not_distrib` and implicit `fort.26`, are retained where applicable.
 The normal-completion message is `Program findhap completed normally`.
+
+An output may be a link to a separate destination, but it must not point to a
+different input or another output file. TurboHap checks file identities before
+writing and stops with an error when paths collide. Reusing `hap.Xseg` as both
+the prior reference and its updated output remains supported. If
+`TURBOHAP_REPORT_EVENTS` is set, use a separate filename for its optional
+event stream; it cannot name a result file in the current output directory.
+
+Enabled legacy outputs must fit their fixed fields. The largest chromosome
+label is 999 for `hap.list` and 9,999 for `hap.inherit`. Each `hap.list`
+record has up to seven digits for its segment, eight for its starting marker
+and six for its length. The `hap.found` and `fort.26` header keeps one blank
+before the step and segment count so it can be read back as a prior file.
+Those fields support up to 99 steps and 99,999 segments in a row.
+Crossover records reserve nine columns for animal and parent IDs and seven
+for each segment, marker and haplotype field. Values outside an enabled
+format's range cause an error naming the affected output.
+
 Inspect completion and errors as well as output files: an old output file can
 survive a run that writes no records to it.
 After a reported failure, files written by that run can contain incomplete
@@ -183,7 +217,7 @@ TurboHap prioritises speed with resident genotype storage and indexed haplotype
 search. TurboHap LM reduces resident storage using chromosome processing,
 packed data, bounded working buffers and temporary disk files. It retains the
 same output decisions and bytes, at the cost of more I/O and some additional
-computation. See the [measured trade-offs](turbohap_benchmarks_051226.md).
+computation. See the [measured trade-offs](turbohap_benchmarks_241226.md).
 
 Peak memory depends on pedigree size, marker counts, chromosome lengths,
 haplotype diversity, options and threads. TurboHap LM also uses temporary disk
@@ -195,6 +229,18 @@ storage when reducing RAM use is the objective.
 Strict exhaustive genotype-layout and marker-map checks run by default before inference opens legacy output files. The separate `turbohap-validate-inputs --directory DIR` auditor collects structural and cross-file issues across every ordinary input and active prior file. See [input validation](INPUT_VALIDATION.md) for report examples, error counts, line/byte locations, optional JSON/TSV and privacy guidance.
 
 Use `--input-validation=warn` only to investigate safe legacy layout ambiguities. It retains the old blank/trailing-digit interpretation and can leave misaligned calls; unsafe inputs still fail. Warning detail is capped at five examples, followed by counts. Normal runs should retain the strict default.
+
+## Very short non-X segments
+
+For a pedigree containing males, TurboHap stops before writing results if a
+segment schedule would make FindHap's no-X sentinel identify an autosomal
+segment as X-specific. In whole-genome scope this occurs when a step gives
+every marker its own segment and the map has no configured X chromosome. In
+chromosome scope it can occur on any non-X chromosome whose markers each form
+one segment, including a chromosome with a single marker. The error identifies
+the step, chromosome and segment. Other segment layouts retain their existing
+behaviour. `--x-corrections` does not bypass this guard; a full correction is
+planned for v1.11.0.
 
 ## Correcting X-dependent progeny scoring
 
@@ -217,6 +263,54 @@ Corrected scoring can change inferred haplotypes, filled genotypes and derived
 result files. TurboHap records its use in the startup diagnostics on stderr.
 [See how the two rules use evidence from a bull’s parents and calves](X_PROGENY.md).
 
+## Ordering male X haplotypes
+
+When two different haplotype assignments for a male's X-specific segment both
+match his dam, TurboHap must decide their order and record which parental
+haplotype each matches in `hap.inherit`.
+[See the illustrated example with and without a recorded sire](X_ORIENTATION.md).
+
+- **`--x-orientation=legacy`** is the whole-genome default. As in FindHap v3, the final
+  ordering step compares the first assignment with the sire and the second
+  with the dam. If the sire is unknown, his comparison cannot trigger a swap
+  and the first inheritance code is `?2`.
+- **`--x-orientation=corrected`** uses the dam for both comparisons, as
+  in the initial match, and orders each separate ambiguous group on the
+  X chromosome. This can change the order in `hap.found` and the codes in
+  `hap.inherit`.
+
+These rules apply in Standard and LM, with or without priors. In whole-genome
+runs you can select corrected ordering independently of
+[X progeny scoring](#correcting-x-dependent-progeny-scoring).
+
+```sh
+/path/to/findhap 20 --x-orientation=corrected
+```
+
+## Enabling both X corrections
+
+Whole-genome runs (`--processing-scope=legacy`, the default) support all four
+combinations. [Chromosome scope](#processing-each-chromosome-independently)
+always enables both corrections.
+
+| Command option | X progeny scoring | Male X ordering |
+| --- | --- | --- |
+| No X option | Legacy | Legacy |
+| `--x-progeny=corrected` | Corrected | Legacy |
+| `--x-orientation=corrected` | Legacy | Corrected |
+| `--x-corrections` | Corrected | Corrected |
+
+`--x-corrections` takes no value. It is equivalent to specifying
+`--x-orientation=corrected --x-progeny=corrected`. Repeating a matching
+setting is allowed. Combining `--x-corrections` with either
+`--x-orientation=legacy` or `--x-progeny=legacy` is an error in either
+argument order, including in chromosome scope.
+
+```sh
+/path/to/findhap 20 --x-corrections
+/path/to/findhap 20 --low-memory --x-corrections
+```
+
 ## Processing each chromosome independently
 
 `--processing-scope=legacy` is the default. It uses genome-wide coverage and
@@ -228,9 +322,10 @@ and genotyped-animal output quality filters separately on each chromosome.
 An animal can qualify for reporting on one chromosome and be excluded on
 another. [Follow one cow through the two analyses](PROCESSING_SCOPE.md).
 
-Chromosome scope automatically uses corrected X-progeny scoring. TurboHap
-prints a startup warning and reports whether it overrode an explicit
-`--x-progeny=legacy` request.
+Chromosome scope automatically corrects both X progeny scoring and male X
+ordering. It overrides `--x-progeny=legacy` and `--x-orientation=legacy`,
+reporting each override at startup. If you also specify `--x-corrections`,
+either explicit legacy setting causes an error, regardless of argument order.
 
 ```sh
 /path/to/findhap 20 --processing-scope=chromosome

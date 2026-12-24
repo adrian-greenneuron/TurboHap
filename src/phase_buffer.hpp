@@ -36,24 +36,12 @@
 #define FINDHAP_PHASE_LM_WORKER_REUSE 0
 #endif
 #endif
-#ifndef FINDHAP_PHASE_LM_WORKER_MAPPING
-#define FINDHAP_PHASE_LM_WORKER_MAPPING 0
-#endif
 #ifndef FINDHAP_PHASE_STD_COMPACT_WORKSPACE
 #if FINDHAP_MAC_MEMORY_DEFAULTS && FINDHAP_MMAP_PHASE_BUFFERS
 #define FINDHAP_PHASE_STD_COMPACT_WORKSPACE 1
 #else
 #define FINDHAP_PHASE_STD_COMPACT_WORKSPACE 0
 #endif
-#endif
-#ifndef FINDHAP_PHASE_STD_SNAPSHOT_REUSE
-#define FINDHAP_PHASE_STD_SNAPSHOT_REUSE 0
-#endif
-#if FINDHAP_PHASE_STD_SNAPSHOT_REUSE < 0 || FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 2
-#error "Standard snapshot reuse must be 0 (existing), 1 (native) or 2 (mapped)"
-#endif
-#if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_WORKER_REUSE && FINDHAP_PHASE_LM_WORKER_MAPPING
-#error "Choose native worker reuse or mapped population workers for this experiment"
 #endif
 
 #if FINDHAP_MMAP_PHASE_BUFFERS
@@ -98,13 +86,6 @@ struct PhaseBufferMapping {
 
 // Mapping is a template policy so allocation failure and exact release can be
 // tested without changing process-wide allocator or address-space limits.
-// Optional compiler-contract experiment. The default owner path is unchanged.
-#if defined(FINDHAP_PHASE_ASSUME_ALIGNED) && FINDHAP_PHASE_ASSUME_ALIGNED && \
-    (defined(__GNUC__) || defined(__clang__))
-#define FINDHAP_PHASE_DATA(pointer) static_cast<T*>(__builtin_assume_aligned(pointer, alignof(std::max_align_t)))
-#else
-#define FINDHAP_PHASE_DATA(pointer) pointer
-#endif
 template<class T, class Mapping = PhaseBufferMapping>
 class MappedPhaseBuffer {
     static_assert(std::is_trivial<T>::value && !std::is_const<T>::value &&
@@ -115,10 +96,6 @@ class MappedPhaseBuffer {
     // and every previous-snapshot/output owner in the engine stack frame.
     struct Header { size_t count, bytes; bool mapped; };
     static constexpr size_t prefix_bytes = 128;
-#if defined(FINDHAP_PHASE_ASSUME_ALIGNED) && FINDHAP_PHASE_ASSUME_ALIGNED
-    static_assert(prefix_bytes % alignof(std::max_align_t) == 0,
-                  "alignment contract requires a suitably aligned prefix");
-#endif
     static_assert(sizeof(Header) <= prefix_bytes && prefix_bytes % alignof(T) == 0);
     T* data_ = nullptr;
     Header* header() const noexcept {
@@ -159,12 +136,11 @@ public:
         }
     }
     size_t capacity() const noexcept { return data_ ? header()->count : 0; }
-    T* get() const noexcept { return FINDHAP_PHASE_DATA(data_); }
-    T& operator[](size_t offset) const noexcept { return FINDHAP_PHASE_DATA(data_)[offset]; }
+    T* get() const noexcept { return data_; }
+    T& operator[](size_t offset) const noexcept { return data_[offset]; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
     bool uses_mapping() const noexcept { return data_ && header()->mapped; }
 };
-#undef FINDHAP_PHASE_DATA
 #undef FINDHAP_PHASE_FRESH
 #undef FINDHAP_PHASE_INLINE
 } // namespace detail
@@ -245,57 +221,6 @@ public:
     size_t spare_capacity() const noexcept { return spare_capacity_; }
     size_t leased_capacity() const noexcept { return leased_capacity_; }
 };
-#if FINDHAP_PHASE_STD_SNAPSHOT_REUSE > 0
-namespace detail {
-template<class T, bool Mapped>
-struct SnapshotPhaseAllocation {
-    using Owner = std::conditional_t<Mapped, PhaseBuffer<T>, std::unique_ptr<T[]>>;
-    static Owner allocate(size_t count) {
-        if constexpr (Mapped) return make_phase_buffer<T>(count);
-        else return Owner(new T[count]);
-    }
-};
-} // namespace detail
-
-// Only completed previous-step snapshots reuse this storage. prepare() may
-// discard old contents; clients reconstruct every consumed byte before use.
-// Rounded spare capacity is virtual storage, not a physical-residency query.
-template<class T, bool Mapped, class Allocation = detail::SnapshotPhaseAllocation<T, Mapped>,
-         size_t GrainBytes = 64 * 1024 * 1024>
-class ReusableSnapshotBuffer {
-    static_assert(std::is_trivial<T>::value && !std::is_const<T>::value &&
-                  !std::is_volatile<T>::value, "snapshots require trivial mutable elements");
-    typename Allocation::Owner data_;
-    size_t capacity_ = 0;
-    static constexpr size_t limit = size_t(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(T);
-    static constexpr size_t grain = std::min(limit, std::max(size_t(1), GrainBytes / sizeof(T)));
-public:
-    ReusableSnapshotBuffer() noexcept = default;
-    ReusableSnapshotBuffer(const ReusableSnapshotBuffer&) = delete;
-    ReusableSnapshotBuffer& operator=(const ReusableSnapshotBuffer&) = delete;
-    ReusableSnapshotBuffer(ReusableSnapshotBuffer&&) noexcept = default;
-    ReusableSnapshotBuffer& operator=(ReusableSnapshotBuffer&&) noexcept = default;
-    void prepare(size_t count) {
-        if (count > limit) throw std::bad_array_new_length();
-        if (data_ && capacity_ >= count) return;
-        data_.reset(); capacity_ = 0;
-        size_t capacity = count;
-        if (count && count <= limit - (grain - 1)) capacity = (count + grain - 1) / grain * grain;
-        try { data_ = Allocation::allocate(capacity); }
-        catch (const std::bad_alloc&) {
-            if (capacity == count) throw;
-            data_ = Allocation::allocate(count); capacity = count;
-        }
-        capacity_ = capacity;
-    }
-    void reset() noexcept { data_.reset(); capacity_ = 0; }
-    size_t capacity() const noexcept { return data_ ? capacity_ : 0; }
-    T* get() const noexcept { return data_.get(); }
-    T& operator[](size_t index) const noexcept { return data_[index]; }
-    explicit operator bool() const noexcept { return bool(data_); }
-};
-#endif
-
 #if FINDHAP_PHASE_LM_WORKER_REUSE
 // Access only while preparing/finishing serial population regions. Pool
 // objects have stable addresses even when another worker slot is appended.

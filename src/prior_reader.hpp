@@ -43,6 +43,12 @@ public:
 
     const char* position() const { return cursor_; }
 
+    bool finished() const {
+        const char* next = cursor_;
+        while (next != end_ && (*next == ' ' || (*next >= '\t' && *next <= '\r'))) ++next;
+        return next == end_;
+    }
+
     bool next(int& value) {
         while (cursor_ != end_ && (*cursor_ == ' ' || (*cursor_ >= '\t' && *cursor_ <= '\r'))) ++cursor_;
         if (cursor_ == end_) return false;

@@ -175,11 +175,7 @@ public:
 
     class PopulationWorker {
         BoundedGenotypeWorkspace& workspace_;
-#if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_WORKER_MAPPING
-        findhap::PhaseBuffer<uint8_t> buffer_;
-#else
         std::unique_ptr<uint8_t[]> buffer_;
-#endif
         size_t capacity_, segment_ = 0, first_ = 0, count_ = 0;
         size_t dirty_first_ = 0, dirty_end_ = 0;
 #if FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_WORKER_REUSE
@@ -225,11 +221,6 @@ public:
               buffer_(pool ? pool->acquire(capacity) : std::unique_ptr<uint8_t[]>(capacity ? new uint8_t[capacity] : nullptr)),
               capacity_(capacity), pool_(pool) {}
         ~PopulationWorker() { if (pool_) pool_->recycle(std::move(buffer_)); }
-#elif FINDHAP_MMAP_PHASE_BUFFERS && FINDHAP_PHASE_LM_WORKER_MAPPING
-        PopulationWorker(BoundedGenotypeWorkspace& workspace, size_t capacity)
-            : workspace_(workspace),
-              buffer_(capacity ? findhap::make_phase_buffer<uint8_t>(capacity) : findhap::PhaseBuffer<uint8_t>()),
-              capacity_(capacity) {}
 #else
         PopulationWorker(BoundedGenotypeWorkspace& workspace, size_t capacity)
             : workspace_(workspace), buffer_(capacity ? new uint8_t[capacity] : nullptr), capacity_(capacity) {}

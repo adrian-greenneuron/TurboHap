@@ -9,17 +9,27 @@
 #include <string_view>
 
 namespace prior_hot {
+struct RecordValidator {
+    virtual ~RecordValidator() = default;
+    virtual void row(std::string_view text, size_t line) = 0;
+    virtual void end(size_t line) = 0;
+};
+
 class BlockRecords {
     static constexpr size_t block_size = 64 * 1024;
     FILE* file_;
     void (*fail_)(const char*);
+    const char* name_;
+    size_t line_ = 0;
     std::unique_ptr<char[]> block_;
     size_t pos_ = 0, size_ = 0;
     bool nul_in_block_ = false;
-    std::string split_, reconstructed_;
+    std::string split_;
     bool pinning_ = false;
     std::vector<std::unique_ptr<char[]>> pinned_, spare_;
     std::deque<std::string> split_rows_;
+    RecordValidator* validator_ = nullptr;
+    bool validated_end_ = false;
 
     bool physical(std::string_view& line, bool& possible_nul) {
         split_.clear();
@@ -58,7 +68,12 @@ class BlockRecords {
     }
 
 public:
-    BlockRecords(FILE* file, void (*fail)(const char*)) : file_(file), fail_(fail) {}
+    BlockRecords(FILE* file, void (*fail)(const char*), const char* name)
+        : file_(file), fail_(fail), name_(name) {}
+    void set_validator(RecordValidator& validator) {
+        validator_ = &validator;
+        validated_end_ = false;
+    }
     void begin_window() {
         for (auto& block : pinned_) spare_.push_back(std::move(block));
         pinned_.clear();
@@ -67,7 +82,7 @@ public:
     }
     bool next_pinned(std::string_view& row) {
         if (!next(row)) return false;
-        if (row.data() == split_.data() || row.data() == reconstructed_.data()) {
+        if (row.data() == split_.data()) {
             split_rows_.emplace_back(row);
             row = split_rows_.back();
         }
@@ -80,32 +95,27 @@ public:
     void rewind_stream() {
         std::rewind(file_);
         pos_ = size_ = 0;
+        line_ = 0;
+        validated_end_ = false;
     }
     // The view remains valid until the next read or rewind on this stream.
     bool next(std::string_view& row) {
-        reconstructed_.clear();
         bool possible_nul;
-        while (physical(row, possible_nul)) {
-            if (!possible_nul || row.find('\0') == row.npos) {
-                if (reconstructed_.empty()) return true;
-                reconstructed_.append(row);
-                row = reconstructed_;
-                return true;
+        if (!physical(row, possible_nul)) {
+            if (validator_ && !validated_end_) {
+                validated_end_ = true;
+                validator_->end(line_);
             }
-            // Preserve the former fgets(4096) + append(C-string) behaviour
-            // even in a malformed file. The common pathway never copies a line.
-            constexpr size_t chunk = 4095;
-            for (size_t i = 0; i < row.size(); i += chunk) {
-                const auto part = row.substr(i, chunk);
-                reconstructed_.append(part.substr(0, part.find('\0')));
-            }
-            if (!reconstructed_.empty() && reconstructed_.back() == '\n') {
-                row = reconstructed_;
-                return true;
-            }
+            return false;
         }
-        row = reconstructed_;
-        return !row.empty();
+        ++line_;
+        if (possible_nul && row.find('\0') != row.npos) {
+            const std::string message = std::string(name_) + " line " + std::to_string(line_) +
+                ": embedded NUL byte";
+            fail_(message.c_str());
+        }
+        if (validator_) validator_->row(row, line_);
+        return true;
     }
     bool next(std::string& owned) {
         std::string_view row;

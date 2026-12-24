@@ -1,5 +1,6 @@
 #include "src/runtime_x86_host.hpp"
 #include "launch_static_engine.hpp"
+#include "x86_glibc_tunables.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +18,7 @@ struct EmbeddedEngine {
 
 #include "RuntimeX86Embedded.hpp"
 
-int main(int argc, char* argv[], char* envp[]) {
+int main(int argc, char* argv[]) {
     const auto host = detect();
     const auto* setting = std::getenv("TURBOHAP_X86_ENGINE");
     const std::string_view requested = setting ? setting : "auto";
@@ -44,16 +45,28 @@ int main(int argc, char* argv[], char* envp[]) {
                   << "\"}\n";
         return 0;
     }
-    std::cerr << "TurboHap x86 static engine: " << engine->profile.name << '\n'
-              << "TurboHap warning: A native build may run faster. "
-              << "For maximum performance, compile TurboHap on the processor you will run it on.\n";
+#if defined(__GLIBC__)
+    // glibc 2.39 can select string copies containing SHRX on AVX2 hosts
+    // without BMI2. OpenMP diagnostics can reach them at startup.
+    // Restrict the child libc selector while keeping the AVX2 engine and ISA.
+    if (host.tier == Tier::avx2 && !__builtin_cpu_supports("bmi2")) {
+        const char* current = std::getenv("GLIBC_TUNABLES");
+        const auto value = safe_string_tunables(current ? current : "");
+        if (setenv("GLIBC_TUNABLES", value.c_str(), 1) != 0) {
+            std::perror("TurboHap: preparing x86 string routines");
+            return 126;
+        }
+    }
+#endif
+    std::cerr << "TurboHap x86 static engine: " << engine->profile.name << '\n';
     for (;;) {
-        const int result = launch_static_engine(*engine, argv, envp);
+        const int result = launch_static_engine(*engine, argv, environ);
         if (requested != "auto" || engine->profile.tier == Tier::baseline) return result;
         engine = automatic(embedded_engines, host, &engine->profile);
         if (!engine || engine->profile.tier == Tier::baseline) {
             std::fputs("TurboHap: accelerated engines could not start. Check executable-memory support or build natively.\n", stderr);
             return result;
         }
+        std::cerr << "TurboHap: trying compatible engine " << engine->profile.name << '\n';
     }
 }

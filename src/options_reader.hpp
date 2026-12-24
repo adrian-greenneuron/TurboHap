@@ -137,16 +137,10 @@ inline Options read_options(std::istream& input) {
 }
 
 inline int thread_argument(const char* argument) {
-    // The baseline GET_COMMAND_ARGUMENT destination is CHARACTER*2.
-    std::string text(argument, std::char_traits<char>::length(argument) < 2 ?
-                     std::char_traits<char>::length(argument) : 2);
-    text.resize(2, ' ');
-    if (text[1] == ' ') text = "0" + text.substr(0, 1);
-    size_t first = text.find_first_not_of(" \t");
-    text = first == std::string::npos ? "" : text.substr(first);
-    size_t end = text.find_first_of(" ,\t/");
-    if (end != std::string::npos) text.resize(end);
-    int count = input_integer(text);
+    const std::string text(argument);
+    const size_t first = text.find_first_not_of(" \t\r");
+    const size_t last = text.find_last_not_of(" \t\r");
+    const int count = input_integer(first == std::string::npos ? "" : text.substr(first, last - first + 1));
     if (count < 1) throw std::runtime_error("thread count must be positive");
     return count;
 }

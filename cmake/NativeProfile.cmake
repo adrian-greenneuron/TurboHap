@@ -1,6 +1,6 @@
 # A named native profile requires a known host, OS vector support and a linked kernel probe.
 set(turbohap_effective_flags "${CMAKE_CXX_COMPILER_ARG1} ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_RELEASE}")
-# The final -march/-mcpu wins if a caller provides more than one target.
+# Record the last target for diagnostics. Probes use the complete compiler flags.
 separate_arguments(turbohap_profile_args NATIVE_COMMAND "${turbohap_effective_flags}")
 set(turbohap_profile_target "")
 foreach(arg IN LISTS turbohap_profile_args)
@@ -21,7 +21,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
     endif()
 endif()
 set(turbohap_profile_reason "compiler-target policy")
+set(turbohap_release_profile TRUE)
 if(CMAKE_BUILD_TYPE AND NOT CMAKE_BUILD_TYPE MATCHES "^[Rr][Ee][Ll][Ee][Aa][Ss][Ee]$" AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(turbohap_release_profile FALSE)
     set(turbohap_profile_reason "compiler-target policy for ${CMAKE_BUILD_TYPE}; no Release profile applied")
 elseif(turbohap_named_x86)
     file(READ "${CMAKE_CURRENT_LIST_DIR}/X86KernelProbe.cpp" probe)
@@ -33,15 +35,6 @@ elseif(turbohap_named_x86)
     else()
         add_compile_definitions(FINDHAP_X86_SKIP_COMPILER_MODEL=1)
         set(turbohap_profile_reason "explicit compiler target ${turbohap_profile_target}; workload kernel probe failed; using architecture defaults")
-    endif()
-elseif(NOT FINDHAP_PORTABLE_BUILD AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"
-        AND turbohap_profile_target MATCHES "^neoverse-(v[12]|n[123])([+].*)?$")
-    turbohap_check_recipe("${CMAKE_CXX_FLAGS_RELEASE}" "${turbohap_arm_test}" isa_ok)
-    if(isa_ok)
-        set(turbohap_profile_reason "explicit compiler target ${turbohap_profile_target}; linked baseline NEON; no host workload profile")
-    else()
-        set(turbohap_profile_reason "explicit compiler target ${turbohap_profile_target}; NEON probe failed; using architecture defaults")
     endif()
 elseif(FINDHAP_PORTABLE_BUILD OR CMAKE_CROSSCOMPILING OR NOT turbohap_can_probe_host)
     set(turbohap_profile_reason "declared target; build host excluded")
@@ -156,5 +149,44 @@ if(FINDHAP_TRY_CPU_PROFILE AND NOT turbohap_profile_reason MATCHES "identity and
 endif()
 if(turbohap_profile_reason STREQUAL "compiler-target policy" AND turbohap_profile_target)
     set(turbohap_profile_reason "explicit compiler target ${turbohap_profile_target}; no host-verified workload profile")
+endif()
+
+# A distribution's target or hardening flags can bypass native selection.
+# Qualify the shared workload separately, after strict profile checks. Never
+# execute a target program or add CPU flags in this fallback.
+if(turbohap_release_profile AND NOT FINDHAP_PORTABLE_BUILD AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    # Preserve bundle and native choices, including explicit disables. A
+    # positive generic compiler flag alone cannot enable the CMake defaults.
+    get_directory_property(turbohap_arm_choices COMPILE_DEFINITIONS)
+    string(REGEX REPLACE "(^|;)-([DU]);" "\\1-\\2" turbohap_arm_args "${turbohap_profile_args}")
+    list(FILTER turbohap_arm_args EXCLUDE REGEX "^-DFINDHAP_(GENERIC_ARM_NEON|WORKLOAD_OPTIMISATIONS)(=1)?$")
+    list(APPEND turbohap_arm_choices ${turbohap_arm_args})
+    list(FILTER turbohap_arm_choices INCLUDE REGEX "^(-[DU])?FINDHAP_(NATIVE_[A-Z0-9_]+|GENERIC_ARM_NEON|WORKLOAD_OPTIMISATIONS)(=|$)")
+    if(NOT turbohap_arm_choices AND NOT turbohap_profile_target MATCHES "^native([+]|$)")
+        if(NOT FINDHAP_WORKLOAD_OPTIMISATIONS OR (DEFINED FINDHAP_GENERIC_ARM_NEON AND NOT FINDHAP_GENERIC_ARM_NEON))
+            string(APPEND turbohap_profile_reason "; shared ARM64 workload disabled")
+        elseif((CMAKE_CROSSCOMPILING OR CMAKE_CXX_COMPILER_TARGET) AND NOT turbohap_profile_target)
+            string(APPEND turbohap_profile_reason "; no explicit Arm CPU or architecture")
+        else()
+            set(turbohap_shared_arm_test [=[
+                #if !defined(__linux__) || !defined(__aarch64__) || !defined(__ARM_NEON)
+                #error The shared workload requires Linux AArch64 NEON
+                #endif
+                #define FINDHAP_GENERIC_ARM_NEON 1
+                #ifndef FINDHAP_POP_VECTOR_SEGMENT
+                #define FINDHAP_POP_VECTOR_SEGMENT 1
+                #endif
+            ]=])
+            turbohap_check_recipe("${CMAKE_CXX_FLAGS_RELEASE}"
+                "${turbohap_shared_arm_test}${turbohap_arm_test}" shared_arm_ok)
+            if(shared_arm_ok)
+                add_compile_definitions(FINDHAP_GENERIC_ARM_NEON=1)
+                string(APPEND turbohap_profile_reason "; linked shared ARM64 NEON workload for compiler target")
+            else()
+                string(APPEND turbohap_profile_reason "; shared ARM64 NEON/OpenMP link check failed")
+            endif()
+        endif()
+    endif()
 endif()
 message(STATUS "TurboHap CPU (Release profile when enabled): ${turbohap_host_identity} [${turbohap_host_model}]; ${turbohap_profile_reason}")

@@ -1,5 +1,5 @@
 #pragma once
-// Optional, coarse reporting events. Never called inside inference hot loops.
+// Optional reporting events. Emit at phase or segment boundaries.
 // Console presentation is independent of result files and optional JSON events.
 #include <chrono>
 #include <cstdio>
@@ -9,6 +9,31 @@
 #include "stdout_policy.hpp"
 
 namespace turbohap_reporting {
+struct StandardIndexTrace {
+    using Clock = std::chrono::steady_clock;
+    int positions = 0;
+    uint64_t searches = 0;
+    Clock::duration elapsed{};
+
+    // One timer per population search after a cap-triggered fallback.
+    class Search {
+        StandardIndexTrace* trace_;
+        Clock::time_point start_{};
+    public:
+        explicit Search(StandardIndexTrace* trace) : trace_(trace) {
+            if (trace_) start_ = Clock::now();
+        }
+        Search(const Search&) = delete;
+        Search& operator=(const Search&) = delete;
+        ~Search() {
+            if (trace_) {
+                trace_->elapsed += Clock::now() - start_;
+                ++trace_->searches;
+            }
+        }
+    };
+};
+
 class Events {
     FILE* file_ = nullptr;
     struct Peak {
@@ -25,6 +50,7 @@ public:
     }
     Events(const Events&) = delete;
     Events& operator=(const Events&) = delete;
+    int descriptor() const noexcept { return file_ ? fileno(file_) : -1; }
     ~Events() {
         if (file_ && std::fclose(file_) != 0)
             std::fprintf(stderr, "TurboHap report: optional event file close failed\n");
@@ -32,6 +58,22 @@ public:
     void phase(const char* name, const char* state, int step = 0, int iteration = 0) const {
         if (modern_stdout()) stdout_clock().print("%s %s; step %d iteration %d\n",
                                                   name, state, step, iteration);
+    }
+    bool enabled() const { return file_ != nullptr; }
+
+    void standard_index_fallback(const StandardIndexTrace& trace, int limit, const char* pass,
+                                 int step, int iteration, int chromosome, int segment) const {
+        if (!file_ || trace.positions == 0) return;
+        // The worker owns this trace for its entire segment pass. A single
+        // stdio call keeps records intact when workers finish concurrently.
+        if (std::fprintf(file_,
+            "{\"schema_version\":1,\"event\":\"standard_index_fallback\",\"reason\":\"position_limit\","
+            "\"pass\":\"%s\",\"step\":%d,\"iteration\":%d,\"chromosome\":%d,\"segment\":%d,"
+            "\"positions\":%d,\"limit\":%d,\"searches\":%llu,\"worker_elapsed_seconds\":%.9f}\n",
+            pass, step, iteration, chromosome, segment, trace.positions, limit,
+            static_cast<unsigned long long>(trace.searches),
+            std::chrono::duration<double>(trace.elapsed).count()) < 0)
+            std::fprintf(stderr, "TurboHap report: optional index event write failed; inference continues\n");
     }
     void emit(const char* kind, int step = 0, int iteration = 0,
               int segments = 0, const int* counts = nullptr, int stride = 1,

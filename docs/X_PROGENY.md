@@ -35,3 +35,5 @@ We checked this 192-animal example in Standard and LM. Each mode matched all ten
 | Analyse and report each chromosome separately | Use `--processing-scope=chromosome`. It automatically selects corrected scoring, overrides an explicit `--x-progeny=legacy` and also applies coverage and quality filters per chromosome. |
 
 [How chromosome scope changes matching and reporting](PROCESSING_SCOPE.md) · [Commands and examples](USAGE.md#correcting-x-dependent-progeny-scoring) · [Output compatibility](COMPATIBILITY.md)
+
+For male X assignment order and the combined `--x-corrections` option, see the [X orientation guide](X_ORIENTATION.md).

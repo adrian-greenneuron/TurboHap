@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 424" width="960" height="424" role="img" aria-labelledby="title desc">
+  <title id="title">Which haplotype goes first on the second X segment?</title>
+  <desc id="desc">The neighbouring segment points to the first parental copy. In the legacy rule the sire's first copy is haplotype 2, so the rows cross and read 2 then 1. Both inheritance codes are ?1. In the corrected rule the dam's first copy is haplotype 1. The rows stay in order, 1 then 2, with codes ?1 and ?2.</desc>
+  <style>
+    text {font-family:'DejaVu Sans',Arial,sans-serif;fill:#172f47}
+    .title {font-size:28px;font-weight:bold}
+    .sub {font-size:17px;fill:#475e72}
+    .head {font-size:19px;font-weight:bold}
+    .label {font-size:17px;font-weight:bold}
+    .note {font-size:16px;fill:#475e72}
+    .hap {font-size:19px;font-weight:bold;fill:white}
+    .code {font-family:'DejaVu Sans Mono',monospace;font-size:21px;font-weight:bold}
+  </style>
+  <rect width="960" height="424" fill="#fff"/>
+  <text x="24" y="40" class="title">Which haplotype goes first on the second X segment?</text>
+  <text x="24" y="69" class="sub">The neighbouring segment points to the first copy of the parent being checked.</text>
+  <path d="M24 88H936" stroke="#c3d1d9"/>
+  <text x="36" y="122" class="label">First comparison</text>
+  <g text-anchor="middle" class="label">
+    <text x="353" y="122">Starting order</text>
+    <text x="615" y="122">hap.found</text>
+    <text x="822" y="122">hap.inherit</text>
+  </g>
+  <rect x="24" y="140" width="912" height="106" rx="6" fill="#f0f3f5"/>
+  <rect x="24" y="255" width="912" height="106" rx="6" fill="#f0f3f5"/>
+  <text x="37" y="174" class="head">Legacy</text>
+  <text x="37" y="199" class="label" style="fill:#25597e">Sire 2</text>
+  <text x="37" y="222" class="note">First copy is haplotype 2</text>
+  <text x="37" y="289" class="head">Corrected</text>
+  <text x="37" y="314" class="label" style="fill:#116d64">Dam 3</text>
+  <text x="37" y="337" class="note">First copy is haplotype 1</text>
+  <g fill="none" stroke-width="6">
+    <path d="M391 171C475 171 493 215 577 215M391 286H577" stroke="#356399"/>
+    <path d="M391 215C475 215 493 171 577 171" stroke="#f0f3f5" stroke-width="13"/>
+    <path d="M391 215C475 215 493 171 577 171M391 330H577" stroke="#a64e17"/>
+  </g>
+  <g fill="#356399">
+    <rect x="313" y="154" width="80" height="34" rx="6"/>
+    <rect x="575" y="198" width="80" height="34" rx="6"/>
+    <rect x="313" y="269" width="80" height="34" rx="6"/>
+    <rect x="575" y="269" width="80" height="34" rx="6"/>
+  </g>
+  <g fill="#a64e17">
+    <rect x="313" y="198" width="80" height="34" rx="6"/>
+    <rect x="575" y="154" width="80" height="34" rx="6"/>
+    <rect x="313" y="313" width="80" height="34" rx="6"/>
+    <rect x="575" y="313" width="80" height="34" rx="6"/>
+  </g>
+  <g text-anchor="middle">
+    <text class="hap" x="353" y="178">1</text>
+    <text class="hap" x="353" y="222">2</text>
+    <text class="hap" x="615" y="178">2</text>
+    <text class="hap" x="615" y="222">1</text>
+    <text class="hap" x="353" y="293">1</text>
+    <text class="hap" x="353" y="337">2</text>
+    <text class="hap" x="615" y="293">1</text>
+    <text class="hap" x="615" y="337">2</text>
+    <text class="code" x="822" y="178">?1</text>
+    <text class="code" x="822" y="222">?1</text>
+    <text class="code" x="822" y="293">?1</text>
+    <text class="code" x="822" y="337">?2</text>
+  </g>
+  <text x="24" y="398" class="sub">The second comparison uses the dam in both cases. The same two haplotypes appear in each result.</text>
+</svg>

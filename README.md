@@ -19,21 +19,29 @@ Here’s what that choice looked like on a simulated dairy cattle dataset with *
 | Program | Run time | Peak memory |
 | --- | --- | --- |
 | GNU FindHap | 7 h 8 min | 20.9 GiB |
-| TurboHap | 2 min 28 s (174.0× faster) | 13.6 GiB (35.1% reduction) |
-| TurboHap LM | 3 min 31 s (122.1× faster) | 5.1 GiB (75.7% reduction) |
+| TurboHap | 2 min 09 s (199.6× faster) | 13.6 GiB (34.9% reduction) |
+| TurboHap LM | 3 min 15 s (132.1× faster) | 5.1 GiB (75.6% reduction) |
 <!-- OPENING_EXAMPLE_END -->
 
 You can try either mode with the [bundled FindHap example](examples/README.md)
 before running your own data.
 
-## What changed in v1.9.1, v1.9.0, v1.8.0, v1.7.0 and v1.6.0
+## What changed in v1.10.0, v1.9.1, v1.9.0, v1.8.0, v1.7.0 and v1.6.0
+
+### v1.10.0 · Faster population matching and prior validation
+
+- Across the nine Spark benchmarks, v1.10.0 reduced runtime by **12.9% in Standard** and **12.0% in LM** compared with the published v1.9.0 results, giving each dataset equal weight. Peak memory rose by **0.6% in Standard** and **1.0% in LM**. [Comparison with v1.9.0](docs/turbohap_release_comparison_241226.md) · [Full v1.10.0 release notes](docs/turbohap_release_notes_241226.md)
+- **Updates with prior haplotypes.** At 80,000 loci, adding 12,500 animals to a reference of 987,500 took **69 s in Standard** and **70 s in LM**. Compared with v1.9.0, runtime fell by **2.0% in Standard** and **4.9% in LM**. [Benchmarks with prior haplotypes](docs/turbohap_prior_benchmarks_241226.md)
+- `--x-orientation=corrected` corrects male X ordering. Use `--x-corrections` for both X corrections. Chromosome scope enables both automatically. [Illustrated X-orientation guide](docs/X_ORIENTATION.md)
+- Both modes use complete masks for short segments and successive screening panels for longer segments.
+- TurboHap now rechecks the original genotype after accepting a conflict, fixes the header in one-step haplotype libraries and checks imported priors. [Reusing existing libraries](docs/REUSING_PRIORS.md)
 
 ### v1.9.1 · Linux executables and native builds
 
 - **Self-contained Linux downloads.** Choose x86-64 or Arm64. The executable selects an engine at startup and runs Standard and LM without installing a compiler or OpenMP runtime.
 - **Native processor selection.** The source build checks the processor features available to TurboHap and the targets supported by the compiler. Compile on the target machine for the highest performance.
 
-The benchmark tables and figures below report the published v1.9.0 measurements. [v1.9.1 release notes](docs/turbohap_release_notes_111226.md)
+The v1.9.1 release used the published v1.9.0 measurements. [v1.9.1 release notes](docs/turbohap_release_notes_111226.md)
 
 ### v1.9.0 · Faster pedigree matching and lower memory use in LM
 
@@ -62,34 +70,34 @@ The benchmark tables and figures below report the published v1.9.0 measurements.
 - With `--processing-scope=chromosome`, each chromosome has its own reference eligibility, quality scores and result files. It automatically uses corrected X-progeny scoring. The default is the FindHap v3 genome-wide analysis. [Worked coverage examples](docs/PROCESSING_SCOPE.md)
 - Added earlier input and capacity checks, a one-command Mac installer and automatic native processor selection. Across nine datasets, v1.6.0 ran 1.36× faster than v1.5.0 in Standard and 1.48× faster in LM, with peak memory reductions of 13% and 15%, respectively. [Full v1.6.0 release notes](https://github.com/adrian-greenneuron/TurboHap/blob/v1.6.0/docs/turbohap_release_notes_201126.md)
 
-[Release history from v1.0.0 to v1.9.0](docs/turbohap_release_history_051226.md)
+[Release history from v1.0.0 to v1.10.0](docs/turbohap_release_history_241226.md)
 
 ## Performance
 
 <!-- HEADLINE_START -->
-On the 250,000-animal, 20,000-locus dataset, TurboHap ran **367.9× faster** than GNU FindHap.
+On the 250,000-animal, 20,000-locus dataset, TurboHap ran **447.6× faster** than GNU FindHap.
 <!-- HEADLINE_END -->
 
-These are the same nine simulated dairy-cattle datasets used for v1.5.0 through v1.8.0. They include uneven marker spacing, overlapping SNP panels, incomplete pedigrees, missing calls and genotyping errors.
+These are the same nine simulated dairy-cattle datasets used for v1.5.0 through v1.9.1. They include uneven marker spacing, overlapping SNP panels, incomplete pedigrees, missing calls and genotyping errors.
 
-Both TurboHap modes ran twice per dataset on an NVIDIA DGX Spark using 20 CPU threads, Clang 22.1.8 and internal NVMe storage. The tables give arithmetic means. We used GNU FindHap controls run with GNU Fortran 15.3.0 and the same inputs, settings and thread count. They have two repetitions per dataset through 100,000 animals and one for each 250,000-animal dataset. The million-animal comparison covers Standard and LM only.
+Both TurboHap modes have two accepted runs per dataset on an NVIDIA DGX Spark using 20 CPU threads, Clang 22.1.8 and internal NVMe storage. The tables give arithmetic means. We used GNU FindHap controls run with GNU Fortran 15.3.0 and the same inputs, settings and thread count. They have two repetitions per dataset through 100,000 animals and one for each 250,000-animal dataset. The million-animal comparison covers Standard and LM only.
 
-![Elapsed time and peak memory by dataset and program](docs/assets/turbohap_benchmarks_051226.png)
+![Elapsed time and peak memory by dataset and program](docs/assets/turbohap_benchmarks_241226.png)
 
 <!-- BENCHMARK_TABLES_START -->
 ### Runtime
 
 | Genotyped animals × loci | GNU FindHap | TurboHap | Speedup | TurboHap LM | Speedup |
 | --- | --- | --- | --- | --- | --- |
-| 10,000 × 20,000 | 3m 58s | 1.70 s | 139.7× | 2.19 s | 108.4× |
-| 10,000 × 80,000 | 7m 38s | 5.13 s | 89.2× | 8.73 s | 52.4× |
-| 25,000 × 20,000 | 12m 44s | 4.23 s | 180.3× | 5.34 s | 143.0× |
-| 25,000 × 80,000 | 21m 50s | 12.71 s | 103.1× | 19.97 s | 65.6× |
-| 100,000 × 20,000 | 1h 49m 02s | 22.02 s | 297.2× | 26.25 s | 249.2× |
-| 100,000 × 80,000 | 2h 3m 02s | 54.25 s | 136.1× | 1m 19s | 93.0× |
-| 250,000 × 20,000 | 7h 58m 46s | 1m 18s | 367.9× | 1m 23s | 345.4× |
-| 250,000 × 80,000 | 7h 8m 23s | 2m 28s | 174.0× | 3m 31s | 122.1× |
-| 1,000,000 × 80,000 | Not run | 14m 54s | — | 18m 40s | — |
+| 10,000 × 20,000 | 3m 58s | 1.42 s | 167.3× | 1.92 s | 123.4× |
+| 10,000 × 80,000 | 7m 38s | 4.71 s | 97.1× | 8.06 s | 56.8× |
+| 25,000 × 20,000 | 12m 44s | 3.80 s | 200.7× | 4.74 s | 161.1× |
+| 25,000 × 80,000 | 21m 50s | 11.41 s | 114.8× | 18.55 s | 70.6× |
+| 100,000 × 20,000 | 1h 49m 02s | 18.16 s | 360.2× | 21.72 s | 301.2× |
+| 100,000 × 80,000 | 2h 3m 02s | 48.23 s | 153.1× | 1m 12s | 102.3× |
+| 250,000 × 20,000 | 7h 58m 46s | 1m 04s | 447.6× | 1m 05s | 442.5× |
+| 250,000 × 80,000 | 7h 8m 23s | 2m 09s | 199.6× | 3m 15s | 132.1× |
+| 1,000,000 × 80,000 | Not run | 13m 10s | — | 16m 16s | — |
 
 ### Peak memory
 
@@ -97,15 +105,15 @@ Peak process RSS is given in GiB. Reductions are relative to GNU FindHap.
 
 | Genotyped animals × loci | GNU FindHap | TurboHap | Reduction | TurboHap LM | Reduction |
 | --- | --- | --- | --- | --- | --- |
-| 10,000 × 20,000 | 2.213 | 0.287 | 87.0% | 0.198 | 91.1% |
-| 10,000 × 80,000 | 8.578 | 0.765 | 91.1% | 0.424 | 95.1% |
-| 25,000 × 20,000 | 2.385 | 0.584 | 75.5% | 0.364 | 84.8% |
-| 25,000 × 80,000 | 9.243 | 1.645 | 82.2% | 0.793 | 91.4% |
-| 100,000 × 20,000 | 3.669 | 2.031 | 44.6% | 1.195 | 67.4% |
-| 100,000 × 80,000 | 12.591 | 5.763 | 54.2% | 2.339 | 81.4% |
-| 250,000 × 20,000 | 8.325 | 5.100 | 38.7% | 2.860 | 65.6% |
-| 250,000 × 80,000 | 20.893 | 13.569 | 35.1% | 5.070 | 75.7% |
-| 1,000,000 × 80,000 | Not run | 65.906 | — | 21.931 | — |
+| 10,000 × 20,000 | 2.213 | 0.291 | 86.8% | 0.201 | 90.9% |
+| 10,000 × 80,000 | 8.578 | 0.768 | 91.0% | 0.427 | 95.0% |
+| 25,000 × 20,000 | 2.385 | 0.591 | 75.2% | 0.372 | 84.4% |
+| 25,000 × 80,000 | 9.243 | 1.651 | 82.1% | 0.797 | 91.4% |
+| 100,000 × 20,000 | 3.669 | 2.054 | 44.0% | 1.223 | 66.7% |
+| 100,000 × 80,000 | 12.591 | 5.778 | 54.1% | 2.353 | 81.3% |
+| 250,000 × 20,000 | 8.325 | 5.139 | 38.3% | 2.865 | 65.6% |
+| 250,000 × 80,000 | 20.893 | 13.597 | 34.9% | 5.100 | 75.6% |
+| 1,000,000 × 80,000 | Not run | 65.952 | — | 22.038 | — |
 <!-- BENCHMARK_TABLES_END -->
 
 Both TurboHap modes matched their reference output files on all nine datasets.
@@ -113,11 +121,11 @@ In the eight comparisons with GNU FindHap, nine files matched byte for byte.
 The tenth, `cross.overs`, contained the same records in a different order.
 See [output compatibility](docs/COMPATIBILITY.md) for how the files were compared.
 
-See the [full benchmark method, figures and individual observations](docs/turbohap_benchmarks_051226.md)
+See the [full benchmark method, figures and individual observations](docs/turbohap_benchmarks_241226.md)
 and [synthetic-dataset recipe](docs/SYNTHETIC_DATASETS.md).
 The exact inputs for all nine benchmarks are available on Zenodo.
 
-[Benchmarks with prior haplotypes](docs/turbohap_prior_benchmarks_061226.md)
+[Benchmarks with prior haplotypes](docs/turbohap_prior_benchmarks_241226.md)
 
 [![Benchmark dataset DOI 10.5281/zenodo.24144449](https://zenodo.org/badge/DOI/10.5281/zenodo.24144449.svg)](https://doi.org/10.5281/zenodo.24144449)
 
@@ -127,7 +135,7 @@ hardware and competing load. Timed runs used the optional modern console mode.
 
 ## Install and run
 
-On Linux, you can download a [self-contained executable](docs/INSTALL.md#self-contained-linux-executable). For a native build, download the source ZIP from the v1.9.1 release’s **Assets**. Extract it and open the folder containing `CMakeLists.txt`. The source package includes the small example used to check your installation.
+On Linux, you can download a [self-contained executable](docs/INSTALL.md#self-contained-linux-executable). For a native build, download the source ZIP from the v1.10.0 release’s **Assets**. Extract it and open the folder containing `CMakeLists.txt`. The source package includes the small example used to check your installation.
 
 **For production, use a native Release build.** Build on the same CPU type that will run your analyses. On a mixed HPC cluster, build once per compute-node CPU type and run each build on matching nodes. If you need one executable across different CPU models of the same architecture, use a [portable build](docs/INSTALL.md#processor-support). It can take longer and use more memory.
 
@@ -148,10 +156,10 @@ On Linux, you can download a [self-contained executable](docs/INSTALL.md#self-co
 /path/to/findhap 20
 ```
 
-Add `--low-memory` for LM. Use separate working directories when keeping results from both modes. The [usage guide](docs/USAGE.md) explains thread selection and the two optional scientific settings.
+Add `--low-memory` for LM. Use separate working directories when keeping results from both modes. The [usage guide](docs/USAGE.md) explains thread selection and the optional scientific settings.
 
 Inputs are `findhap.options`, `pedigree.file`, `chromosome.data` and
-`genotypes.txt`, plus any active prior files. Run the independent input auditor
+`genotypes.txt`, plus any [active prior files](docs/REUSING_PRIORS.md#set-up-an-update). Run the independent input auditor
 before inference if you want a detailed report:
 
 ```sh
@@ -175,7 +183,7 @@ formats. See [console output and run logs](docs/USAGE.md#console-output-and-run-
 
 ## Manuscript
 
-The manuscript and supplement use **TurboHap v1.6.0** for all code and benchmark results. The paper describes the FindHap algorithm, the implementation and the nine-dataset study. [Manuscript (PDF)](docs/paper/v1.6.0/turbohap_manuscript_201126.pdf) · [Supplementary methods (PDF)](docs/paper/v1.6.0/turbohap_supplement_201126.pdf) · [v1.9.0 benchmarks](docs/turbohap_benchmarks_051226.md) · [Original October study](https://github.com/adrian-greenneuron/TurboHap/tree/v1.5.0/docs/paper)
+The manuscript and supplement use **TurboHap v1.6.0** for all code and benchmark results. The paper describes the FindHap algorithm, the implementation and the nine-dataset study. [Manuscript (PDF)](docs/paper/v1.6.0/turbohap_manuscript_201126.pdf) · [Supplementary methods (PDF)](docs/paper/v1.6.0/turbohap_supplement_201126.pdf) · [v1.10.0 benchmarks](docs/turbohap_benchmarks_241226.md) · [Original October study](https://github.com/adrian-greenneuron/TurboHap/tree/v1.5.0/docs/paper)
 
 ## Licence and commercial use
 
